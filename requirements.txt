@@ -1,0 +1,11 @@
+ultralytics
+supervision<0.28
+opencv-python
+onnx
+onnxruntime
+numpy
+pandas
+matplotlib
+pyyaml
+pytest
+ruff

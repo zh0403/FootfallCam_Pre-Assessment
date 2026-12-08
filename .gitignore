@@ -1,0 +1,23 @@
+# Python environments & caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Raw video assets & generated outputs
+data/raw/
+outputs/
+runs/
+
+# Local agent config & IDE settings
+AGENTS.md
+.vscode/
+
+# Model weights & secrets (keep ONNX artifacts trackable)
+*.pt
+!models/*.onnx
+.env
+
+# Disallowed report artifacts
+BUILD_REPORT_*.md
