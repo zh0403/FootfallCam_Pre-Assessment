@@ -32,19 +32,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--train-count",
         type=int,
-        default=2400,
+        default=3600,
         help="Total number of synthetic training samples.",
     )
     parser.add_argument(
         "--val-count",
         type=int,
-        default=400,
+        default=500,
         help="Total number of synthetic validation samples.",
     )
     parser.add_argument(
         "--neg-ratio",
         type=float,
-        default=0.30,
+        default=0.45,
         help="Fraction of hard-negative samples without staff tags (0.0 to 1.0).",
     )
     parser.add_argument(

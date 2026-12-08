@@ -59,6 +59,9 @@ def test_generate_overhead_person_roi_positive_labels_and_360_containment() -> N
         assert x2 <= 1.0 + 1e-6
         assert y2 <= 1.0 + 1e-6
         assert bw >= 0.03 and bh >= 0.03
+        # Tight physical overhead scale: max tag span stays within ~7%-18% of the 256x256 ROI
+        max_span = max(bw, bh)
+        assert 0.065 <= max_span <= 0.195
 
 
 def test_generate_overhead_person_roi_hard_negatives_empty_labels() -> None:

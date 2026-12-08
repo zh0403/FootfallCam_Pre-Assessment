@@ -90,6 +90,103 @@ def crop_person_roi(
     return canvas
 
 
+def inverse_rotate_boxes_xyxy(
+    boxes: np.ndarray,
+    angle_cw: int,
+    orig_w: int,
+    orig_h: int,
+) -> np.ndarray:
+    """Map ``xyxy`` boxes from a clockwise-rotated view back into original image coordinates.
+
+    Supports ``angle_cw`` in ``{0, 90, 180, 270}`` matching ``cv2.ROTATE_90_CLOCKWISE``,
+    ``cv2.ROTATE_180``, and ``cv2.ROTATE_90_COUNTERCLOCKWISE``. Outputs are strictly clamped
+    to ``[0, orig_w]`` and ``[0, orig_h]`` with ``x1 < x2`` and ``y1 < y2`` for valid boxes.
+    """
+    if orig_w <= 0 or orig_h <= 0:
+        raise ValueError(f"orig_w and orig_h must be positive, got ({orig_w}, {orig_h})")
+    if angle_cw not in (0, 90, 180, 270):
+        raise ValueError(f"angle_cw must be one of (0, 90, 180, 270), got {angle_cw}")
+
+    arr = np.asarray(boxes, dtype=np.float32)
+    if arr.size == 0:
+        return np.empty((0, 4), dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[1] != 4:
+        raise ValueError(f"Expected boxes of shape (N, 4), got {arr.shape}")
+
+    x1 = arr[:, 0]
+    y1 = arr[:, 1]
+    x2 = arr[:, 2]
+    y2 = arr[:, 3]
+
+    w_f = float(orig_w)
+    h_f = float(orig_h)
+
+    if angle_cw == 0:
+        nx1, ny1, nx2, ny2 = x1, y1, x2, y2
+    elif angle_cw == 90:
+        # Forward 90 CW: x' = orig_h - y, y' = x  =>  x = y', y = orig_h - x'
+        nx1 = y1
+        nx2 = y2
+        ny1 = h_f - x2
+        ny2 = h_f - x1
+    elif angle_cw == 180:
+        # Forward 180: x' = orig_w - x, y' = orig_h - y
+        nx1 = w_f - x2
+        nx2 = w_f - x1
+        ny1 = h_f - y2
+        ny2 = h_f - y1
+    else:  # 270 CW == 90 CCW
+        # Forward 90 CCW: x' = y, y' = orig_w - x  =>  x = orig_w - y', y = x'
+        nx1 = w_f - y2
+        nx2 = w_f - y1
+        ny1 = x1
+        ny2 = x2
+
+    ox1 = np.clip(np.minimum(nx1, nx2), 0.0, w_f)
+    ox2 = np.clip(np.maximum(nx1, nx2), 0.0, w_f)
+    oy1 = np.clip(np.minimum(ny1, ny2), 0.0, h_f)
+    oy2 = np.clip(np.maximum(ny1, ny2), 0.0, h_f)
+    return np.stack([ox1, oy1, ox2, oy2], axis=-1).astype(np.float32, copy=False)
+
+
+def _class_agnostic_nms(
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    iou_threshold: float,
+) -> np.ndarray:
+    """Apply greedy class-agnostic NMS to ``xyxy`` boxes and return kept indices."""
+    if boxes.shape[0] == 0:
+        return np.empty((0,), dtype=np.int64)
+
+    x1 = boxes[:, 0]
+    y1 = boxes[:, 1]
+    x2 = boxes[:, 2]
+    y2 = boxes[:, 3]
+    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+
+    order = np.argsort(-scores, kind="mergesort")
+    keep: list[int] = []
+
+    while order.size > 0:
+        idx = int(order[0])
+        keep.append(idx)
+        if order.size == 1:
+            break
+
+        rest = order[1:]
+        xx1 = np.maximum(x1[idx], x1[rest])
+        yy1 = np.maximum(y1[idx], y1[rest])
+        xx2 = np.minimum(x2[idx], x2[rest])
+        yy2 = np.minimum(y2[idx], y2[rest])
+
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        union = areas[idx] + areas[rest] - inter
+        iou = np.where(union > 0.0, inter / union, 0.0)
+        order = rest[iou <= iou_threshold]
+
+    return np.asarray(keep, dtype=np.int64)
+
+
 class OverheadPersonTracker:
     """Top-down person detector and multi-object tracker using YOLO + ByteTrack."""
 
@@ -112,6 +209,7 @@ class OverheadPersonTracker:
             from ultralytics import YOLO
 
             self.detector = YOLO(self.config.person_model)
+        self.model = self.detector
 
         self.tracker: sv.ByteTrack
         self.reset_tracker(self.fps)
@@ -127,28 +225,98 @@ class OverheadPersonTracker:
             minimum_consecutive_frames=self.config.minimum_consecutive_frames,
         )
 
+    def _extract_person_detections(self, result: Any) -> sv.Detections:
+        """Convert one Ultralytics result into COCO person-only supervision Detections."""
+        detections = sv.Detections.from_ultralytics(result)
+        if len(detections) == 0:
+            return detections
+        if detections.class_id is not None:
+            person_mask = detections.class_id == self.PERSON_CLASS_ID
+            detections = detections[person_mask]
+        return detections
+
     def _detect_persons(self, frame: np.ndarray) -> sv.Detections:
-        """Run YOLO person detection (COCO class 0 only) and convert to supervision Detections."""
-        results = self.detector.predict(
-            source=frame,
+        """Run YOLO person detection (single-view or batched 4-way rotational TTA)."""
+        use_half = self.device == "cuda"
+        if not self.config.enable_rotation_tta:
+            results = self.model.predict(
+                source=frame,
+                imgsz=self.config.person_imgsz,
+                conf=self.config.person_conf,
+                iou=self.config.person_iou,
+                classes=[self.PERSON_CLASS_ID],
+                device=self.device,
+                half=use_half,
+                verbose=False,
+            )
+            if not results:
+                return sv.Detections.empty()
+            return self._extract_person_detections(results[0])
+
+        orig_h, orig_w = frame.shape[:2]
+        img_0 = frame
+        img_90 = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+        img_180 = cv2.rotate(frame, cv2.ROTATE_180)
+        img_270 = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        angles_cw = (0, 90, 180, 270)
+
+        results = self.model.predict(
+            source=[img_0, img_90, img_180, img_270],
+            classes=[self.PERSON_CLASS_ID],
             imgsz=self.config.person_imgsz,
             conf=self.config.person_conf,
             iou=self.config.person_iou,
-            classes=[self.PERSON_CLASS_ID],
             device=self.device,
+            half=use_half,
             verbose=False,
         )
         if not results:
             return sv.Detections.empty()
 
-        detections = sv.Detections.from_ultralytics(results[0])
-        if len(detections) == 0:
-            return detections
+        all_boxes: list[np.ndarray] = []
+        all_scores: list[np.ndarray] = []
 
-        if detections.class_id is not None:
-            person_mask = detections.class_id == self.PERSON_CLASS_ID
-            detections = detections[person_mask]
-        return detections
+        for result, angle_cw in zip(results, angles_cw):
+            det = self._extract_person_detections(result)
+            if len(det) == 0:
+                continue
+
+            mapped_boxes = inverse_rotate_boxes_xyxy(
+                det.xyxy,
+                angle_cw=angle_cw,
+                orig_w=orig_w,
+                orig_h=orig_h,
+            )
+            scores = (
+                np.asarray(det.confidence, dtype=np.float32)
+                if det.confidence is not None
+                else np.ones(len(det), dtype=np.float32)
+            )
+            valid_mask = (mapped_boxes[:, 2] > mapped_boxes[:, 0]) & (
+                mapped_boxes[:, 3] > mapped_boxes[:, 1]
+            )
+            if np.any(valid_mask):
+                all_boxes.append(mapped_boxes[valid_mask])
+                all_scores.append(scores[valid_mask])
+
+        if not all_boxes:
+            return sv.Detections.empty()
+
+        merged_boxes = np.concatenate(all_boxes, axis=0)
+        merged_scores = np.concatenate(all_scores, axis=0)
+        keep = _class_agnostic_nms(
+            merged_boxes,
+            merged_scores,
+            iou_threshold=self.config.tta_nms_iou,
+        )
+        if keep.size == 0:
+            return sv.Detections.empty()
+
+        return sv.Detections(
+            xyxy=merged_boxes[keep],
+            confidence=merged_scores[keep],
+            class_id=np.full(keep.size, self.PERSON_CLASS_ID, dtype=int),
+        )
 
     def process_frame(
         self,

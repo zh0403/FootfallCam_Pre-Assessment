@@ -76,7 +76,7 @@ Return ONLY valid JSON matching the requested schema with an assessment entry fo
 - notes: brief visual explanation (max 16 words)
 """
 
-FALLBACK_VISION_MODELS = ("gemini-3.5-flash", "gemini-3.5-flash-lite")
+FALLBACK_VISION_MODELS = ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite")
 
 _FRAME_RE = re.compile(r"frame_(\d+)", re.IGNORECASE)
 _TRACK_DIR_RE = re.compile(r"track_(\d+)", re.IGNORECASE)
@@ -121,7 +121,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--model",
         type=str,
-        default="gemini-2.5-flash",
+        default="gemini-4-hydrogen",
         help="Gemini Vision model name.",
     )
     parser.add_argument(
@@ -271,7 +271,9 @@ def _query_gemini_batch(
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
         response_schema=BatchCropAssessment,
-        temperature=0.0,
+        thinking_config=types.ThinkingConfig(
+            thinking_level=types.ThinkingLevel.LOW,
+        ),
     )
 
     model_idx = 0

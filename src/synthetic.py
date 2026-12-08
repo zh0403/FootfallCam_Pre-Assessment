@@ -181,10 +181,205 @@ def _sample_floor_background(
     return np.clip(bg, 0, 255).astype(np.uint8)
 
 
-def _sample_shirt_color(rng: np.random.Generator) -> tuple[np.ndarray, str]:
-    """Sample realistic overhead shirt BGR color heavily weighting dark/black and white/light."""
+def _draw_margin_clutter(
+    canvas: np.ndarray,
+    rng: np.random.Generator,
+    intensity: float = 1.0,
+) -> None:
+    """Render realistic overhead office/retail furniture clutter in the outer 18-28% margins.
+
+    Includes wooden/grey desk edges, white sheets of paper, dark keyboards with key-grid
+    texture, monitor bezels, and chair armrests so Stage 2 learns to ignore background clutter.
+    """
+    h, w = canvas.shape[:2]
+    if h < 48 or w < 48:
+        return
+
+    sides = ["top", "bottom", "left", "right"]
+    rng.shuffle(sides)
+    n_sides = int(rng.choice([1, 2, 3], p=[0.42, 0.43, 0.15]))
+    if intensity > 1.0:
+        n_sides = min(3, max(2, n_sides))
+
+    for side in sides[:n_sides]:
+        depth_frac = float(rng.uniform(0.18, 0.28))
+        if side in ("top", "bottom"):
+            depth = max(10, round(h * depth_frac))
+            y1 = 0 if side == "top" else h - depth
+            y2 = depth if side == "top" else h
+            x1, x2 = 0, w
+        else:
+            depth = max(10, round(w * depth_frac))
+            x1 = 0 if side == "left" else w - depth
+            x2 = depth if side == "left" else w
+            y1, y2 = 0, h
+
+        # 1. Wooden or matte grey desk surface along the margin strip
+        desk_style = str(rng.choice(["wood_desk", "grey_desk", "white_desk", "dark_counter"]))
+        if desk_style == "wood_desk":
+            desk_bgr = (
+                int(rng.integers(55, 115)),
+                int(rng.integers(100, 165)),
+                int(rng.integers(145, 210)),
+            )
+        elif desk_style == "white_desk":
+            val = int(rng.integers(200, 238))
+            desk_bgr = (val, val, val)
+        elif desk_style == "dark_counter":
+            val = int(rng.integers(32, 72))
+            desk_bgr = (val, val + 3, val + 5)
+        else:
+            val = int(rng.integers(125, 185))
+            desk_bgr = (val, val, val)
+
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), desk_bgr, -1)
+        # Subtle bevel shadow on inner desk edge
+        bevel_col = tuple(max(0, c - 35) for c in desk_bgr)
+        if side == "top":
+            cv2.line(canvas, (x1, y2 - 1), (x2, y2 - 1), bevel_col, 2)
+        elif side == "bottom":
+            cv2.line(canvas, (x1, y1), (x2, y1), bevel_col, 2)
+        elif side == "left":
+            cv2.line(canvas, (x2 - 1, y1), (x2 - 1, y2), bevel_col, 2)
+        else:
+            cv2.line(canvas, (x1, y1), (x1, y2), bevel_col, 2)
+
+        # 2. Populate margin with 1-2 realistic office/retail clutter objects
+        n_items = int(rng.choice([1, 2], p=[0.45, 0.55]))
+        for _ in range(n_items):
+            item = str(
+                rng.choice(
+                    ["paper_sheet", "keyboard", "monitor_bezel", "chair_armrest"],
+                    p=[0.35, 0.30, 0.20, 0.15],
+                )
+            )
+            strip_w = max(8, x2 - x1)
+            strip_h = max(8, y2 - y1)
+            cx_i = float(rng.uniform(x1 + strip_w * 0.18, x2 - strip_w * 0.18))
+            cy_i = float(rng.uniform(y1 + strip_h * 0.18, y2 - strip_h * 0.18))
+            base_ang = 0.0 if side in ("top", "bottom") else 90.0
+            ang_rad = math.radians(base_ang + float(rng.uniform(-18.0, 18.0)))
+
+            if item == "paper_sheet":
+                pw = float(rng.uniform(16.0, max(20.0, min(w, h) * 0.36)))
+                ph = float(rng.uniform(12.0, max(15.0, min(w, h) * 0.26)))
+                rect = np.array(
+                    [[-pw / 2, -ph / 2], [pw / 2, -ph / 2], [pw / 2, ph / 2], [-pw / 2, ph / 2]],
+                    dtype=np.float32,
+                )
+                pts = _rotate_points(rect, (0.0, 0.0), ang_rad) + np.array([cx_i, cy_i])
+                paper_v = int(rng.integers(212, 252))
+                cv2.fillConvexPoly(canvas, np.round(pts).astype(np.int32), (paper_v, paper_v, paper_v))
+                cv2.polylines(canvas, [np.round(pts).astype(np.int32)], True, (150, 150, 150), 1)
+                # Subtle printed text/header lines on the paper
+                fwd_p = np.array([math.cos(ang_rad), math.sin(ang_rad)], dtype=np.float32)
+                nrm_p = np.array([-math.sin(ang_rad), math.cos(ang_rad)], dtype=np.float32)
+                for row_f in (-0.28, -0.05, 0.18):
+                    p_a = np.array([cx_i, cy_i]) + nrm_p * (row_f * ph) - fwd_p * (pw * 0.34)
+                    p_b = np.array([cx_i, cy_i]) + nrm_p * (row_f * ph) + fwd_p * (pw * 0.34)
+                    line_v = int(rng.integers(85, 165))
+                    cv2.line(
+                        canvas,
+                        (round(p_a[0]), round(p_a[1])),
+                        (round(p_b[0]), round(p_b[1])),
+                        (line_v, line_v, line_v),
+                        1,
+                    )
+
+            elif item == "keyboard":
+                kw = float(rng.uniform(26.0, max(30.0, min(w, h) * 0.45)))
+                kh = float(rng.uniform(10.0, max(13.0, min(w, h) * 0.18)))
+                rect = np.array(
+                    [[-kw / 2, -kh / 2], [kw / 2, -kh / 2], [kw / 2, kh / 2], [-kw / 2, kh / 2]],
+                    dtype=np.float32,
+                )
+                pts = _rotate_points(rect, (0.0, 0.0), ang_rad) + np.array([cx_i, cy_i])
+                kb_base = int(rng.integers(22, 58))
+                cv2.fillConvexPoly(canvas, np.round(pts).astype(np.int32), (kb_base, kb_base, kb_base))
+                # High-frequency periodic key-grid texture inside keyboard
+                fwd_k = np.array([math.cos(ang_rad), math.sin(ang_rad)], dtype=np.float32)
+                nrm_k = np.array([-math.sin(ang_rad), math.cos(ang_rad)], dtype=np.float32)
+                key_col = int(rng.integers(70, 145))
+                n_cols = int(rng.integers(6, 12))
+                n_rows = int(rng.integers(3, 5))
+                for r_idx in range(n_rows):
+                    rf = -0.36 + 0.72 * (r_idx / max(1, n_rows - 1))
+                    for c_idx in range(n_cols):
+                        cf = -0.42 + 0.84 * (c_idx / max(1, n_cols - 1))
+                        kp = np.array([cx_i, cy_i]) + fwd_k * (cf * kw) + nrm_k * (rf * kh)
+                        kx, ky = round(float(kp[0])), round(float(kp[1]))
+                        if 1 <= kx < w - 1 and 1 <= ky < h - 1:
+                            canvas[ky - 1 : ky + 1, kx - 1 : kx + 1] = (key_col, key_col, key_col)
+
+            elif item == "monitor_bezel":
+                bezel_d = max(5, round(depth * float(rng.uniform(0.32, 0.62))))
+                bezel_col = int(rng.integers(14, 42))
+                if side == "top":
+                    bx1 = int(rng.integers(0, max(1, w // 3)))
+                    bx2 = min(w, bx1 + int(rng.integers(w // 3, max(w // 3 + 1, w))))
+                    cv2.rectangle(canvas, (bx1, 0), (bx2, bezel_d), (bezel_col, bezel_col, bezel_col), -1)
+                    if rng.random() < 0.6:
+                        cv2.line(canvas, (bx1 + 3, bezel_d - 2), (bx2 - 3, bezel_d - 2), (165, 175, 185), 1)
+                elif side == "bottom":
+                    bx1 = int(rng.integers(0, max(1, w // 3)))
+                    bx2 = min(w, bx1 + int(rng.integers(w // 3, max(w // 3 + 1, w))))
+                    cv2.rectangle(canvas, (bx1, h - bezel_d), (bx2, h), (bezel_col, bezel_col, bezel_col), -1)
+                elif side == "left":
+                    by1 = int(rng.integers(0, max(1, h // 3)))
+                    by2 = min(h, by1 + int(rng.integers(h // 3, max(h // 3 + 1, h))))
+                    cv2.rectangle(canvas, (0, by1), (bezel_d, by2), (bezel_col, bezel_col, bezel_col), -1)
+                else:
+                    by1 = int(rng.integers(0, max(1, h // 3)))
+                    by2 = min(h, by1 + int(rng.integers(h // 3, max(h // 3 + 1, h))))
+                    cv2.rectangle(canvas, (w - bezel_d, by1), (w, by2), (bezel_col, bezel_col, bezel_col), -1)
+
+            else:
+                # Curved dark chair armrest or backrest rim near ROI border
+                arm_col = int(rng.integers(18, 60))
+                rx = max(6, round(min(w, h) * float(rng.uniform(0.14, 0.28))))
+                ry = max(3, round(min(w, h) * float(rng.uniform(0.05, 0.10))))
+                cv2.ellipse(
+                    canvas,
+                    (round(cx_i), round(cy_i)),
+                    (rx, ry),
+                    math.degrees(ang_rad),
+                    0,
+                    360,
+                    (arm_col, arm_col, arm_col),
+                    -1,
+                )
+
+
+def _sample_shirt_color(
+    rng: np.random.Generator,
+    has_tag: bool = True,
+) -> tuple[np.ndarray, str]:
+    """Sample realistic overhead shirt BGR color.
+
+    For positive samples, heavily samples bright/overexposed white shirts (45%) so the detector
+    learns white-shirt contrast inversion where only the dark 3-tooth comb stands out.
+    """
     roll = float(rng.random())
-    if roll < 0.32:
+    light_prob = 0.45 if has_tag else 0.35
+    dark_prob = 0.33 if has_tag else 0.35
+
+    if roll < light_prob:
+        # Pure white / overexposed white / off-white / light cool grey
+        if rng.random() < 0.55:
+            # Bright / overexposed white shirt
+            base = int(rng.integers(228, 253))
+        else:
+            base = int(rng.integers(198, 232))
+        color = np.array(
+            [
+                base + int(rng.integers(-8, 7)),
+                base + int(rng.integers(-6, 7)),
+                base + int(rng.integers(-8, 7)),
+            ],
+            dtype=np.float32,
+        )
+        tone = "light"
+    elif roll < light_prob + dark_prob:
         # Black / charcoal / very dark navy
         base = int(rng.integers(10, 44))
         color = np.array(
@@ -196,18 +391,6 @@ def _sample_shirt_color(rng: np.random.Generator) -> tuple[np.ndarray, str]:
             dtype=np.float32,
         )
         tone = "dark"
-    elif roll < 0.64:
-        # Pure white / off-white / light cool grey
-        base = int(rng.integers(198, 248))
-        color = np.array(
-            [
-                base + int(rng.integers(-10, 10)),
-                base + int(rng.integers(-8, 8)),
-                base + int(rng.integers(-10, 8)),
-            ],
-            dtype=np.float32,
-        )
-        tone = "light"
     else:
         palette = [
             (115, 118, 122),  # medium grey
@@ -228,7 +411,7 @@ def _sample_shirt_color(rng: np.random.Generator) -> tuple[np.ndarray, str]:
             dtype=np.float32,
         )
         tone = "mid"
-    return np.clip(color, 6.0, 252.0), tone
+    return np.clip(color, 6.0, 254.0), tone
 
 
 def _rotate_points(
@@ -249,6 +432,7 @@ def _rotate_points(
 def _draw_overhead_person(
     canvas: np.ndarray,
     rng: np.random.Generator,
+    has_tag: bool = True,
 ) -> dict[str, object]:
     """Draw a realistic 90-degree overhead person silhouette onto ``canvas`` in-place.
 
@@ -268,7 +452,7 @@ def _draw_overhead_person(
     min_dim = float(min(w, h))
     shoulder_half_w = min_dim * float(rng.uniform(0.27, 0.38))
     torso_half_len = min_dim * float(rng.uniform(0.24, 0.35))
-    shirt_color, shirt_tone = _sample_shirt_color(rng)
+    shirt_color, shirt_tone = _sample_shirt_color(rng, has_tag=has_tag)
 
     # Soft floor drop-shadow under person
     shadow_mask = np.zeros((h, w), dtype=np.uint8)
@@ -453,9 +637,34 @@ def _draw_overhead_person(
         255,
     ).astype(np.uint8)
 
+    # Subtle specular hair glint or collar highlight (common overhead distractor on both classes)
+    if rng.random() < 0.40:
+        glint_center = (
+            round(head_cx + float(rng.uniform(-head_rx * 0.35, head_rx * 0.35))),
+            round(head_cy + float(rng.uniform(-head_ry * 0.35, head_ry * 0.35))),
+        )
+        glint_mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.ellipse(
+            glint_mask,
+            glint_center,
+            (max(2, round(head_rx * 0.38)), max(1, round(head_ry * 0.16))),
+            body_angle_deg + float(rng.uniform(-35.0, 35.0)),
+            0,
+            360,
+            255,
+            -1,
+        )
+        glint_soft = cv2.GaussianBlur(glint_mask, (3, 3), 0.9).astype(np.float32) / 255.0
+        glint_boost = float(rng.uniform(45.0, 115.0))
+        canvas[:] = np.clip(
+            canvas.astype(np.float32) + glint_soft[..., None] * glint_boost,
+            0,
+            255,
+        ).astype(np.uint8)
+
     # Chest placement center: in front of head on the torso
-    chest_fwd = torso_half_len * float(rng.uniform(0.08, 0.48))
-    chest_lat = shoulder_half_w * float(rng.uniform(-0.36, 0.36))
+    chest_fwd = torso_half_len * float(rng.uniform(0.08, 0.44))
+    chest_lat = shoulder_half_w * float(rng.uniform(-0.34, 0.34))
     chest_center = (
         cx + float(fwd[0] * chest_fwd + right[0] * chest_lat),
         cy + float(fwd[1] * chest_fwd + right[1] * chest_lat),
@@ -464,6 +673,9 @@ def _draw_overhead_person(
     return {
         "torso_mask": torso_mask,
         "chest_center": chest_center,
+        "head_center": (head_cx, head_cy),
+        "head_rx": head_rx,
+        "head_ry": head_ry,
         "body_angle_deg": body_angle_deg,
         "fwd": fwd,
         "right": right,
@@ -479,27 +691,42 @@ def _composite_piano_key_tag(
     person: dict[str, object],
     rng: np.random.Generator,
 ) -> np.ndarray:
-    """Warp and composite a piano-key tag onto the overhead person's chest.
+    """Warp and composite a tightly scaled piano-key tag onto the overhead person's chest.
+
+    Final tag spans 7%-18% of the square letterboxed ROI (matching real 14-26 px overhead
+    chest badges), with dedicated white-shirt contrast inversion where only the dark top bar
+    and 3 dark comb teeth remain visible.
 
     Returns the 4 warped corner points ``(4, 2)`` in ``canvas`` pixel coordinates.
     """
     h, w = canvas.shape[:2]
+    max_dim = float(max(w, h))
     aspect = float(rng.uniform(1.48, 1.74))
     tag_src_w = 160
     tag_src_h = max(48, round(tag_src_w / aspect))
     tag_img = render_piano_key_tag(width=tag_src_w, height=tag_src_h).astype(np.float32)
+
+    shirt_tone = str(person["shirt_tone"])
+    # On white/light shirts, overexposure often washes out the thin side/bottom outer border,
+    # leaving primarily the thick top bar and 3 dark comb teeth.
+    if shirt_tone == "light" and rng.random() < 0.65:
+        dilate_k = int(rng.choice([3, 5]))
+        kernel = np.ones((dilate_k, dilate_k), dtype=np.uint8)
+        tag_img = cv2.dilate(tag_img, kernel)
+        # Fade thin bottom/side borders slightly while keeping the top bar + 3 comb teeth intact
+        border_fade = float(rng.uniform(0.35, 0.85))
+        teeth_cut = round(tag_src_h * 0.58)
+        tag_img[teeth_cut:, :] = tag_img[teeth_cut:, :] * (1.0 - border_fade) + 246.0 * border_fade
 
     # Subtle tag print & exposure variation before warping
     tag_img *= float(rng.uniform(0.88, 1.06))
     tag_img += float(rng.uniform(-10.0, 12.0))
     tag_img = np.clip(tag_img, 0.0, 255.0)
 
-    # Realistic overhead scale: 14-44 px width on the ~90-150 px native canvas
-    max_feasible_w = min(44.0, float(min(w, h)) * 0.40)
-    min_feasible_w = min(14.0, max_feasible_w * 0.65)
-    target_w = float(rng.uniform(min_feasible_w, max(min_feasible_w + 1.0, max_feasible_w)))
+    # Tight physical overhead scale: final axis-aligned span strictly within 7%-18% of 256x256 ROI.
+    target_w = max_dim * float(rng.uniform(0.088, 0.165))
     # Foreshortening from overhead chest slope (vertical compression)
-    foreshorten_y = float(rng.uniform(0.68, 1.06))
+    foreshorten_y = float(rng.uniform(0.80, 1.04))
     target_h = (target_w / aspect) * foreshorten_y
 
     # Full 0-360 degree rotation (body_angle is uniform [0, 360) + chest yaw jitter)
@@ -523,21 +750,31 @@ def _composite_piano_key_tag(
         ],
         dtype=np.float32,
     )
-    persp_jitter_x = rng.uniform(-0.14, 0.14, size=4).astype(np.float32) * hw
-    persp_jitter_y = rng.uniform(-0.14, 0.14, size=4).astype(np.float32) * hh
+    persp_jitter_x = rng.uniform(-0.12, 0.12, size=4).astype(np.float32) * hw
+    persp_jitter_y = rng.uniform(-0.12, 0.12, size=4).astype(np.float32) * hh
     warped_local = base_corners + np.stack([persp_jitter_x, persp_jitter_y], axis=-1)
 
-    # Rotate into full 0-360 orientation and place at chest center clamped safely inside frame
+    # Rotate into full 0-360 orientation and enforce exact 7%-18% ROI span bounds
     rot_corners = _rotate_points(warped_local, (0.0, 0.0), tag_angle_rad)
+    rot_w = float(rot_corners[:, 0].max() - rot_corners[:, 0].min())
+    rot_h = float(rot_corners[:, 1].max() - rot_corners[:, 1].min())
+    max_span_ratio = max(rot_w, rot_h) / max(1.0, max_dim)
+    if max_span_ratio > 0.178:
+        rot_corners *= 0.175 / max_span_ratio
+    elif max_span_ratio < 0.072:
+        rot_corners *= 0.075 / max(1e-6, max_span_ratio)
+
     min_rx, min_ry = float(rot_corners[:, 0].min()), float(rot_corners[:, 1].min())
     max_rx, max_ry = float(rot_corners[:, 0].max()), float(rot_corners[:, 1].max())
 
-    margin = 3.0
+    # Keep tag safely inside the interior person region (never in extreme outer margin)
+    margin_x = max(6.0, w * 0.12)
+    margin_y = max(6.0, h * 0.12)
     chest_x, chest_y = person["chest_center"]  # type: ignore[misc]
-    low_x = margin - min_rx
-    high_x = (w - 1.0 - margin) - max_rx
-    low_y = margin - min_ry
-    high_y = (h - 1.0 - margin) - max_ry
+    low_x = margin_x - min_rx
+    high_x = (w - 1.0 - margin_x) - max_rx
+    low_y = margin_y - min_ry
+    high_y = (h - 1.0 - margin_y) - max_ry
 
     if high_x < low_x:
         place_x = w * 0.5
@@ -550,12 +787,13 @@ def _composite_piano_key_tag(
         place_y = float(np.clip(chest_y, low_y, high_y))
 
     dst_corners = rot_corners + np.array([place_x, place_y], dtype=np.float32)
-    dst_corners[:, 0] = np.clip(dst_corners[:, 0], 1.0, w - 2.0)
-    dst_corners[:, 1] = np.clip(dst_corners[:, 1], 1.0, h - 2.0)
+    dst_corners[:, 0] = np.clip(dst_corners[:, 0], 2.0, w - 3.0)
+    dst_corners[:, 1] = np.clip(dst_corners[:, 1], 2.0, h - 3.0)
 
     # Pre-filter high-res tag before downsampling perspective warp to avoid aliasing
-    downsample_ratio = max(1.0, tag_src_w / max(1.0, target_w))
-    pre_sigma = max(0.3, 0.35 * downsample_ratio)
+    eff_target_w = max(6.0, float(np.linalg.norm(dst_corners[1] - dst_corners[0])))
+    downsample_ratio = max(1.0, tag_src_w / eff_target_w)
+    pre_sigma = max(0.35, 0.38 * downsample_ratio)
     tag_filtered = cv2.GaussianBlur(tag_img, (0, 0), sigmaX=pre_sigma)
 
     src_corners = np.array(
@@ -592,20 +830,28 @@ def _composite_piano_key_tag(
 
     # Realistic shirt-dependent contrast blending
     canvas_f = canvas.astype(np.float32)
-    shirt_tone = str(person["shirt_tone"])
     mask_bool = alpha > 0.15
     local_bg_lum = (
         float(np.mean(canvas_f[mask_bool])) if np.any(mask_bool) else float(np.mean(canvas_f))
     )
 
     if shirt_tone == "light" or local_bg_lum > 175.0:
-        # On white/light shirts, white tag background blends into shirt color so dark top bar
-        # and 3 vertical teeth dominate (multiply-like blending with slight ambient lift).
+        # White/light-shirt contrast inversion: white card background merges seamlessly into
+        # the bright shirt luminance, leaving mainly the compact dark top bar + 3 comb teeth
+        # with realistic optical highlight washout, reduced contrast, and slight blur.
         tag_norm = np.clip(warped_tag / 245.0, 0.0, 1.0)
-        blended_tag = canvas_f * (0.18 + 0.82 * tag_norm)
-        # Keep slight paper contrast near bright white slots
-        paper_mix = float(rng.uniform(0.15, 0.45))
+        ink_floor = float(rng.uniform(0.16, 0.48))
+        blended_tag = canvas_f * (ink_floor + (1.0 - ink_floor) * tag_norm)
+        # Keep minimal card paper contrast so bright white shirts swallow the white border
+        paper_mix = float(rng.uniform(0.0, 0.16))
         effective_tag = blended_tag * (1.0 - paper_mix) + warped_tag * paper_mix
+        if rng.random() < 0.65:
+            # Slight optical softness on tiny white-shirt comb teeth
+            effective_tag = cv2.GaussianBlur(
+                effective_tag,
+                (0, 0),
+                sigmaX=float(rng.uniform(0.35, 0.90)),
+            )
         out = canvas_f * (1.0 - alpha[..., None]) + effective_tag * alpha[..., None]
     elif shirt_tone == "dark" or local_bg_lum < 70.0:
         # On black/dark shirts, bright white slots dominate with subtle highlight bloom.
@@ -635,16 +881,19 @@ def _draw_hard_negative_distractor(
             "plain_white_patch",
             "wrong_bar_count",
             "collar_stripes",
+            "shirt_collar",
+            "headset_glint",
             "chest_logo",
             "lanyard",
             "pocket_or_zipper",
         ],
-        p=[0.18, 0.16, 0.20, 0.14, 0.12, 0.10, 0.10],
+        p=[0.12, 0.16, 0.18, 0.11, 0.12, 0.10, 0.08, 0.06, 0.07],
     )
     if kind == "plain":
         return
 
     h, w = canvas.shape[:2]
+    max_dim = float(max(w, h))
     chest_x, chest_y = person["chest_center"]  # type: ignore[misc]
     body_angle_deg = float(person["body_angle_deg"])  # type: ignore[arg-type]
     angle_rad = math.radians(body_angle_deg + 90.0 + float(rng.uniform(-25.0, 25.0)))
@@ -652,8 +901,8 @@ def _draw_hard_negative_distractor(
     right = np.asarray(person["right"], dtype=np.float32)
 
     if kind == "plain_white_patch":
-        # Blank white/light rectangle (no black piano-key teeth)
-        pw = float(rng.uniform(14.0, 36.0))
+        # Blank white/light chest card (no black piano-key teeth)
+        pw = max_dim * float(rng.uniform(0.08, 0.22))
         ph = pw / float(rng.uniform(1.2, 2.0))
         rect = np.array(
             [[-pw / 2, -ph / 2], [pw / 2, -ph / 2], [pw / 2, ph / 2], [-pw / 2, ph / 2]],
@@ -666,7 +915,7 @@ def _draw_hard_negative_distractor(
             cv2.polylines(canvas, [np.round(pts).astype(np.int32)], True, (40, 40, 40), 1)
 
     elif kind == "wrong_bar_count":
-        # 2-bar or 6-bar / 7-bar stripe patch (explicitly distinct from 3-tooth piano-key)
+        # 2-stripe or 6-stripe / 7-stripe graphic (explicitly distinct from 3-tooth comb)
         patch_w = 120
         patch_h = 72
         patch = np.full((patch_h, patch_w, 3), 238, dtype=np.uint8)
@@ -677,7 +926,7 @@ def _draw_hard_negative_distractor(
             x2 = max(x1 + 2, round((2 * i + 2) * bar_step))
             patch[8 : patch_h - 8, x1:x2] = int(rng.integers(15, 45))
 
-        tw = float(rng.uniform(16.0, 38.0))
+        tw = max_dim * float(rng.uniform(0.09, 0.24))
         th = tw * (patch_h / patch_w)
         rect = np.array(
             [[-tw / 2, -th / 2], [tw / 2, -th / 2], [tw / 2, th / 2], [-tw / 2, th / 2]],
@@ -705,6 +954,40 @@ def _draw_hard_negative_distractor(
             0,
             255,
         ).astype(np.uint8)
+
+    elif kind == "shirt_collar":
+        # High-contrast V-neck / polo shirt collar flaps near neck/upper chest
+        head_x, head_y = person["head_center"]  # type: ignore[misc]
+        neck = np.array([head_x, head_y], dtype=np.float32) + fwd * float(person["head_rx"]) * 0.85  # type: ignore[arg-type]
+        collar_col = (
+            tuple(int(v) for v in rng.integers(205, 250, size=3))
+            if str(person["shirt_tone"]) != "light"
+            else tuple(int(v) for v in rng.integers(35, 115, size=3))
+        )
+        for side_s in (-1.0, 1.0):
+            p1 = neck + right * (side_s * float(rng.uniform(4.0, 9.0)))
+            p2 = neck + right * (side_s * float(rng.uniform(12.0, 20.0))) + fwd * float(rng.uniform(4.0, 11.0))
+            p3 = neck + fwd * float(rng.uniform(11.0, 18.0)) + right * (side_s * 3.0)
+            tri = np.round(np.stack([p1, p2, p3], axis=0)).astype(np.int32)
+            cv2.fillConvexPoly(canvas, tri, collar_col)
+            cv2.polylines(canvas, [tri], True, (30, 30, 30), 1)
+
+    elif kind == "headset_glint":
+        # Overhead headset band + metallic earcup / shoulder specular glint
+        head_x, head_y = person["head_center"]  # type: ignore[misc]
+        head_rx = float(person["head_rx"])  # type: ignore[arg-type]
+        p_l = np.array([head_x, head_y]) - right * (head_rx * 0.95)
+        p_r = np.array([head_x, head_y]) + right * (head_rx * 0.95)
+        cv2.line(
+            canvas,
+            (round(p_l[0]), round(p_l[1])),
+            (round(p_r[0]), round(p_r[1])),
+            (40, 40, 45),
+            2,
+        )
+        for ep in (p_l, p_r):
+            cv2.circle(canvas, (round(ep[0]), round(ep[1])), int(rng.integers(3, 6)), (225, 230, 235), -1)
+            cv2.circle(canvas, (round(ep[0]), round(ep[1])), int(rng.integers(2, 4)), (30, 30, 35), 1)
 
     elif kind == "collar_stripes":
         # Parallel stripes across torso/collar (like striped polo or plaid shirt)
@@ -891,7 +1174,11 @@ def generate_overhead_person_roi(
         native_w = max(64, round(long_side * aspect_ratio))
 
     native_canvas = _sample_floor_background(native_h, native_w, gen)
-    person = _draw_overhead_person(native_canvas, gen)
+    # Render cluttered office/retail margin furniture on BOTH positives and hard negatives
+    margin_clutter_prob = 0.78 if has_tag else 0.90
+    if gen.random() < margin_clutter_prob:
+        _draw_margin_clutter(native_canvas, gen, intensity=1.0 if has_tag else 1.25)
+    person = _draw_overhead_person(native_canvas, gen, has_tag=has_tag)
 
     tag_corners_native: np.ndarray | None = None
     if has_tag:
