@@ -7,5 +7,7 @@ numpy
 pandas
 matplotlib
 pyyaml
+google-genai
+python-dotenv
 pytest
 ruff

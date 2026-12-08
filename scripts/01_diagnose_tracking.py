@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
+import time
 from collections import defaultdict
 from pathlib import Path
 
@@ -81,10 +83,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Stage 1 diagnostic: overhead person detection, ByteTrack MOT, and ROI crops."
     )
+    defaults = PipelineConfig()
     parser.add_argument("--video", type=str, required=True, help="Input video path.")
-    parser.add_argument("--model", type=str, default="yolo11s.pt", help="Ultralytics YOLO model.")
-    parser.add_argument("--imgsz", type=int, default=960, help="Inference image size.")
-    parser.add_argument("--conf", type=float, default=0.20, help="Detection confidence threshold.")
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=defaults.person_model,
+        help="Ultralytics YOLO model.",
+    )
+    parser.add_argument("--imgsz", type=int, default=defaults.person_imgsz, help="Inference image size.")
+    parser.add_argument(
+        "--conf",
+        type=float,
+        default=defaults.person_conf,
+        help="Detection confidence threshold.",
+    )
     parser.add_argument(
         "--out-dir",
         type=str,
@@ -92,9 +105,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Directory for annotated video and JSON summary.",
     )
     parser.add_argument(
+        "--crops-dir",
+        type=str,
+        default="outputs/crops",
+        help="Directory for exported square letterboxed ROI crops.",
+    )
+    parser.add_argument(
         "--export-crops",
         action="store_true",
-        help="Export square letterboxed ROI crops to outputs/crops/track_{id:03d}/.",
+        help="Export square letterboxed ROI crops to <crops-dir>/track_{id:03d}/.",
     )
     parser.add_argument(
         "--crop-stride",
@@ -127,10 +146,29 @@ def run_diagnostic(args: argparse.Namespace) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_video_path = out_dir / "stage1_tracks.mp4"
     summary_path = out_dir / "stage1_summary.json"
-    crops_root = Path("outputs/crops")
+    crops_root = Path(args.crops_dir)
+
+    if args.export_crops:
+        if crops_root.exists():
+            for child in crops_root.iterdir():
+                if child.is_dir():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+        crops_root.mkdir(parents=True, exist_ok=True)
 
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(out_video_path), fourcc, effective_fps, (width, height))
+    if not writer.isOpened() and out_video_path.exists():
+        fallback_name = f"stage1_tracks_{int(time.time())}.mp4"
+        fallback_path = out_dir / fallback_name
+        writer = cv2.VideoWriter(str(fallback_path), fourcc, effective_fps, (width, height))
+        if writer.isOpened():
+            print(
+                f"WARNING: '{out_video_path}' is locked by another process; "
+                f"writing annotated video to '{fallback_path}' instead."
+            )
+            out_video_path = fallback_path
     if not writer.isOpened():
         cap.release()
         raise RuntimeError(f"Failed to create output video writer: {out_video_path}")
@@ -144,7 +182,7 @@ def run_diagnostic(args: argparse.Namespace) -> dict:
     tracker = OverheadPersonTracker(
         config=config,
         device=device,
-        frame_rate=round(effective_fps),
+        fps=effective_fps,
     )
 
     total_frames = 0
@@ -153,6 +191,7 @@ def run_diagnostic(args: argparse.Namespace) -> dict:
     track_frames: dict[int, list[int]] = defaultdict(list)
     track_confs: dict[int, list[float]] = defaultdict(list)
     track_sizes: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    t_start = time.perf_counter()
 
     try:
         while True:
@@ -191,6 +230,9 @@ def run_diagnostic(args: argparse.Namespace) -> dict:
         cap.release()
         writer.release()
 
+    elapsed_sec = max(1e-6, time.perf_counter() - t_start)
+    processing_fps = round(total_frames / elapsed_sec, 2) if total_frames > 0 else 0.0
+
     detection_frame_pct = (
         round((frames_with_detections / total_frames) * 100.0, 2) if total_frames > 0 else 0.0
     )
@@ -224,10 +266,13 @@ def run_diagnostic(args: argparse.Namespace) -> dict:
         "iou": config.person_iou,
         "total_frames": total_frames,
         "fps": round(effective_fps, 3),
+        "elapsed_sec": round(elapsed_sec, 2),
+        "processing_fps": processing_fps,
         "resolution": [width, height],
         "frames_with_detections": frames_with_detections,
         "detection_frame_pct": detection_frame_pct,
         "unique_track_count": len(tracks_summary),
+        "crops_dir": str(crops_root),
         "exported_crops": exported_crops,
         "tracks": tracks_summary,
     }
@@ -249,6 +294,10 @@ def _print_summary_table(
     print(f"Device / Model : {summary['device']} / {summary['model']} (imgsz={summary['imgsz']}, conf={summary['conf']})")
     print(f"Resolution     : {width}x{height} @ {summary['fps']:.2f} FPS")
     print(f"Total Frames   : {summary['total_frames']}")
+    print(
+        f"Throughput     : {summary['processing_fps']:.2f} FPS "
+        f"({summary['elapsed_sec']:.2f}s elapsed)"
+    )
     print(
         f"Detections     : {summary['frames_with_detections']}/{summary['total_frames']} "
         f"frames ({summary['detection_frame_pct']:.2f}%)"

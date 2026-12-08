@@ -99,11 +99,12 @@ class OverheadPersonTracker:
         self,
         config: PipelineConfig | None = None,
         device: str | None = None,
-        frame_rate: int = 30,
+        fps: float = 25.0,
         detector: Any | None = None,
     ) -> None:
         self.config = config if config is not None else PipelineConfig()
         self.device = device if device is not None else select_device()
+        self.fps = float(fps) if fps > 0 else 25.0
 
         if detector is not None:
             self.detector = detector
@@ -112,9 +113,18 @@ class OverheadPersonTracker:
 
             self.detector = YOLO(self.config.person_model)
 
+        self.tracker: sv.ByteTrack
+        self.reset_tracker(self.fps)
+
+    def reset_tracker(self, fps: float = 25.0) -> None:
+        """Reset ByteTrack state with configured parameters and dynamic video FPS."""
+        self.fps = float(fps) if fps > 0 else 25.0
         self.tracker = sv.ByteTrack(
-            track_activation_threshold=self.config.person_conf,
-            frame_rate=max(1, int(frame_rate)),
+            track_activation_threshold=self.config.track_activation_threshold,
+            lost_track_buffer=self.config.lost_track_buffer,
+            minimum_matching_threshold=self.config.minimum_matching_threshold,
+            frame_rate=max(1, round(self.fps)),
+            minimum_consecutive_frames=self.config.minimum_consecutive_frames,
         )
 
     def _detect_persons(self, frame: np.ndarray) -> sv.Detections:

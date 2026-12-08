@@ -26,10 +26,14 @@ def select_device() -> str:
 class PipelineConfig:
     """Shared configuration for the 3-stage top-down staff identification pipeline."""
 
-    person_model: str = "yolo11s.pt"
+    person_model: str = "yolo11m.pt"
     person_imgsz: int = 960
     person_conf: float = 0.20
     person_iou: float = 0.50
+    track_activation_threshold: float = 0.25
+    lost_track_buffer: int = 45
+    minimum_matching_threshold: float = 0.80
+    minimum_consecutive_frames: int = 3
     roi_size: int = 256
     roi_pad_ratio: float = 0.12
     tag_model_path: str = "models/tag_verifier.onnx"

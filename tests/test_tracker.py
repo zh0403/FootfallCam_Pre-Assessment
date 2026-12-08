@@ -65,10 +65,14 @@ def test_select_device_priority(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_pipeline_config_defaults() -> None:
     cfg = PipelineConfig()
-    assert cfg.person_model == "yolo11s.pt"
+    assert cfg.person_model == "yolo11m.pt"
     assert cfg.person_imgsz == 960
     assert cfg.person_conf == 0.20
     assert cfg.person_iou == 0.50
+    assert cfg.track_activation_threshold == 0.25
+    assert cfg.lost_track_buffer == 45
+    assert cfg.minimum_matching_threshold == 0.80
+    assert cfg.minimum_consecutive_frames == 3
     assert cfg.roi_size == 256
     assert cfg.roi_pad_ratio == 0.12
     assert cfg.tag_model_path == "models/tag_verifier.onnx"
@@ -111,21 +115,22 @@ def test_crop_person_roi_boundary_clamping() -> None:
 def test_tracker_centroid_math_and_persistent_ids(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sv.Detections, "from_ultralytics", staticmethod(_fake_from_ultralytics))
 
-    # Two moving people across 5 consecutive frames plus one non-person distraction (class 2).
+    # Two moving people across 7 consecutive frames plus one non-person distraction (class 2).
+    num_frames = 7
     scripted_frames = [
         [
             (100.0 + i * 4.0, 100.0 + i * 2.0, 160.0 + i * 4.0, 180.0 + i * 2.0, 0.92, 0),
             (400.0 - i * 3.0, 220.0 + i * 3.0, 470.0 - i * 3.0, 300.0 + i * 3.0, 0.88, 0),
             (10.0, 10.0, 50.0, 50.0, 0.95, 2),  # Non-person class should be filtered out.
         ]
-        for i in range(5)
+        for i in range(num_frames)
     ]
 
     detector = _MockUltralyticsDetector(scripted_frames)
     tracker = OverheadPersonTracker(
         config=PipelineConfig(person_conf=0.20),
         device="cpu",
-        frame_rate=25,
+        fps=25.0,
         detector=detector,
     )
 
@@ -133,7 +138,7 @@ def test_tracker_centroid_math_and_persistent_ids(monkeypatch: pytest.MonkeyPatc
     ids_per_frame: list[list[int]] = []
     obs_per_frame: list[list[TrackObservation]] = []
 
-    for frame_idx in range(5):
+    for frame_idx in range(num_frames):
         observations = tracker.process_frame(frame, frame_idx=frame_idx, fps=25.0)
         obs_per_frame.append(observations)
         ids_per_frame.append([obs.track_id for obs in observations])
@@ -141,15 +146,16 @@ def test_tracker_centroid_math_and_persistent_ids(monkeypatch: pytest.MonkeyPatc
     # Confirm detector was called with COCO person class [0] only.
     assert all(call["classes"] == [0] for call in detector.calls)
 
-    # Confirm 2 persistent track IDs are maintained across frames.
-    assert len(obs_per_frame[0]) == 2
-    baseline_ids = ids_per_frame[0]
+    # Confirm 2 persistent track IDs are maintained once activated (minimum_consecutive_frames=3).
+    active_frames = [i for i, obs in enumerate(obs_per_frame) if len(obs) == 2]
+    assert len(active_frames) >= 4
+    baseline_ids = ids_per_frame[active_frames[0]]
     assert len(set(baseline_ids)) == 2
-    for frame_ids in ids_per_frame[1:]:
-        assert frame_ids == baseline_ids
+    for idx in active_frames[1:]:
+        assert ids_per_frame[idx] == baseline_ids
 
     # Verify centroid and timestamp math on the last frame.
-    last_frame_idx = 4
+    last_frame_idx = num_frames - 1
     expected_centroids = {
         (130.0 + last_frame_idx * 4.0, 140.0 + last_frame_idx * 2.0),
         (435.0 - last_frame_idx * 3.0, 260.0 + last_frame_idx * 3.0),
@@ -163,3 +169,42 @@ def test_tracker_centroid_math_and_persistent_ids(monkeypatch: pytest.MonkeyPatc
         assert obs.frame_idx == last_frame_idx
         assert obs.timestamp_sec == pytest.approx(last_frame_idx / 25.0)
         assert obs.conf > 0.8
+
+
+def test_tracker_bytetrack_init_and_reset_tracker(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorded_kwargs: list[dict] = []
+    real_bytetrack = sv.ByteTrack
+
+    def _spy_bytetrack(**kwargs):
+        recorded_kwargs.append(kwargs)
+        return real_bytetrack(**kwargs)
+
+    monkeypatch.setattr(sv, "ByteTrack", _spy_bytetrack)
+
+    cfg = PipelineConfig(
+        track_activation_threshold=0.30,
+        lost_track_buffer=60,
+        minimum_matching_threshold=0.82,
+        minimum_consecutive_frames=4,
+    )
+    detector = _MockUltralyticsDetector([])
+    tracker = OverheadPersonTracker(config=cfg, device="cpu", fps=29.97, detector=detector)
+
+    assert tracker.fps == pytest.approx(29.97)
+    assert len(recorded_kwargs) == 1
+    assert recorded_kwargs[0] == {
+        "track_activation_threshold": 0.30,
+        "lost_track_buffer": 60,
+        "minimum_matching_threshold": 0.82,
+        "frame_rate": 30,
+        "minimum_consecutive_frames": 4,
+    }
+
+    first_instance = tracker.tracker
+    tracker.reset_tracker(fps=15.0)
+    assert tracker.fps == pytest.approx(15.0)
+    assert tracker.tracker is not first_instance
+    assert len(recorded_kwargs) == 2
+    assert recorded_kwargs[1]["frame_rate"] == 15
+    assert recorded_kwargs[1]["lost_track_buffer"] == 60
+    assert recorded_kwargs[1]["minimum_consecutive_frames"] == 4
