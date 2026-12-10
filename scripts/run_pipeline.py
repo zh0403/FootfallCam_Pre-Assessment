@@ -25,7 +25,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.config import PipelineConfig, select_device
-from src.tag_verifier import OnnxTagVerifier, TagDetection, is_light_torso_roi
+from src.tag_verifier import OnnxTagVerifier, TagDetection, is_light_ring_around_box
 from src.temporal_fusion import (
     FrameStaffRecord,
     TrackDecision,
@@ -596,8 +596,10 @@ def _plot_trajectory_2d(
 
 def _select_report_keyframes(
     records: list[FrameStaffRecord],
-    light_shirt_keys: set[tuple[int, int]],
     height: int,
+    video_path: Path | None = None,
+    luma_threshold: float = 140.0,
+    frames_by_idx: dict[int, np.ndarray] | None = None,
 ) -> dict[str, int]:
     """Select up to 4 representative frame indices for technical report keyframe export."""
     half_h = float(height) / 2.0
@@ -629,19 +631,54 @@ def _select_report_keyframes(
         best_lower = max(lower_candidates, key=lambda r: (r.tag_prob, -r.frame_idx))
         selected["keyframe_lower_staff.png"] = best_lower.frame_idx
 
-    light_candidates = [
+    tag_records = [
         rec
         for rec in records
         if rec.staff_present
         and not rec.interpolated
-        and rec.track_id is not None
-        and (rec.frame_idx, rec.track_id) in light_shirt_keys
+        and rec.tag_bbox_xyxy is not None
     ]
+    light_candidates: list[FrameStaffRecord] = []
+    if tag_records:
+        if frames_by_idx is not None:
+            for rec in tag_records:
+                frame_bgr = frames_by_idx.get(rec.frame_idx)
+                if (
+                    frame_bgr is not None
+                    and rec.tag_bbox_xyxy is not None
+                    and is_light_ring_around_box(
+                        frame_bgr,
+                        rec.tag_bbox_xyxy,
+                        luma_threshold=luma_threshold,
+                    )
+                ):
+                    light_candidates.append(rec)
+        elif video_path is not None and video_path.exists():
+            rec_by_frame = {rec.frame_idx: rec for rec in tag_records}
+            max_frame = max(rec_by_frame)
+            cap_kf = cv2.VideoCapture(str(video_path))
+            if cap_kf.isOpened():
+                try:
+                    for f_idx in range(max_frame + 1):
+                        if f_idx in rec_by_frame:
+                            ret, frame_bgr = cap_kf.read()
+                            if not ret:
+                                break
+                            rec = rec_by_frame[f_idx]
+                            if rec.tag_bbox_xyxy is not None and is_light_ring_around_box(
+                                frame_bgr,
+                                rec.tag_bbox_xyxy,
+                                luma_threshold=luma_threshold,
+                            ):
+                                light_candidates.append(rec)
+                        else:
+                            if not cap_kf.grab():
+                                break
+                finally:
+                    cap_kf.release()
+
     if light_candidates:
-        best_light = max(
-            light_candidates,
-            key=lambda r: (1 if r.tag_bbox_xyxy is not None else 0, r.tag_prob, -r.frame_idx),
-        )
+        best_light = max(light_candidates, key=lambda r: (r.tag_prob, -r.frame_idx))
         selected["keyframe_light_shirt.png"] = best_light.frame_idx
 
     nadir_candidates = [
@@ -721,7 +758,6 @@ def run_pipeline(args: argparse.Namespace) -> dict:
     tag_results_by_key: dict[tuple[int, int], TagDetection] = {}
     track_eval_count: dict[int, int] = defaultdict(int)
     track_has_hit: set[int] = set()
-    light_shirt_keys: set[tuple[int, int]] = set()
     frame_max_tag_probs: list[float] = []
     bg_samples: list[np.ndarray] = []
 
@@ -760,8 +796,6 @@ def run_pipeline(args: argparse.Namespace) -> dict:
                     pad_ratio=config.roi_pad_ratio,
                     out_size=config.roi_size,
                 )
-                if is_light_torso_roi(roi, luma_threshold=config.light_shirt_luma_threshold):
-                    light_shirt_keys.add((frame_idx, obs.track_id))
 
                 tag_det = verifier.detect(
                     roi_bgr=roi,
@@ -802,15 +836,21 @@ def run_pipeline(args: argparse.Namespace) -> dict:
     video_out_path: Path | None = None
     saved_keyframes: dict[str, dict[str, int | str]] = {}
     if not args.no_video and total_frames > 0:
+        keyframes_dir = out_dir / "keyframes"
+        if keyframes_dir.exists():
+            for stale_file in keyframes_dir.iterdir():
+                if stale_file.is_file():
+                    stale_file.unlink()
+
         keyframe_targets = _select_report_keyframes(
             records=frame_records,
-            light_shirt_keys=light_shirt_keys,
             height=height,
+            video_path=video_path,
+            luma_threshold=config.light_shirt_luma_threshold,
         )
         keyframes_by_frame: dict[int, list[str]] = defaultdict(list)
         for kf_name, kf_frame in keyframe_targets.items():
             keyframes_by_frame[kf_frame].append(kf_name)
-        keyframes_dir = out_dir / "keyframes"
         if keyframe_targets:
             keyframes_dir.mkdir(parents=True, exist_ok=True)
 

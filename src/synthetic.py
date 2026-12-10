@@ -8,9 +8,180 @@ realistic shirt contrast blending, imaging degradations, and hard-negative distr
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import cv2
 import numpy as np
+
+
+def load_reference_tag_template(path: str | Path) -> np.ndarray:
+    """Load and tightly crop the monochrome piano-key badge face from a reference image.
+
+    Supports both tightly cropped badge templates and full photos where the monochrome badge
+    is worn on a colored shirt, using camera- and path-agnostic achromatic contrast + comb
+    transition detection.
+
+    Args:
+        path: Filesystem path to the reference tag image.
+
+    Returns:
+        Clean 3-channel monochrome BGR ``uint8`` template of the extracted badge face.
+    """
+    img_path = Path(path)
+    if not img_path.exists():
+        raise FileNotFoundError(f"Reference tag image not found: {img_path}")
+
+    bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+    if bgr is None or bgr.size == 0 or bgr.ndim != 3 or bgr.shape[2] != 3:
+        raise ValueError(f"Failed to read valid BGR reference tag image: {img_path}")
+
+    h, w = bgr.shape[:2]
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    sat = hsv[:, :, 1]
+    val = hsv[:, :, 2]
+    # Absolute RGB chroma (max - min) stays small on dark JPEG-noisy black ink where HSV S spikes.
+    chroma = bgr.max(axis=2).astype(np.int16) - bgr.min(axis=2).astype(np.int16)
+
+    def _finalize_crop(crop_bgr: np.ndarray) -> np.ndarray:
+        crop_gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        p02, p98 = np.percentile(crop_gray, [2, 98])
+        if p98 > p02 + 20.0:
+            crop_gray = (crop_gray - p02) / (p98 - p02) * 234.0 + 12.0
+        crop_u8 = np.clip(crop_gray, 0.0, 255.0).astype(np.uint8)
+        ch, cw = crop_u8.shape[:2]
+        target_w = 160
+        target_h = max(32, round(target_w * (ch / max(1.0, float(cw)))))
+        interp = cv2.INTER_AREA if cw > target_w else cv2.INTER_CUBIC
+        resized = cv2.resize(crop_u8, (target_w, target_h), interpolation=interp)
+        return cv2.cvtColor(resized, cv2.COLOR_GRAY2BGR)
+
+    # Fast path: image is already a tightly cropped monochrome badge.
+    img_aspect = w / max(1.0, float(h))
+    p10_all, p90_all = np.percentile(gray, [10, 90])
+    bright_achrom = ((sat <= 65) & (val >= 155)).astype(np.uint8) * 255
+    ys_b, xs_b = np.where(bright_achrom > 0)
+    if (
+        1.05 <= img_aspect <= 2.45
+        and float(sat.mean()) < 35.0
+        and p10_all < 75.0
+        and p90_all > 175.0
+        and len(xs_b) > 0
+        and (xs_b.max() - xs_b.min()) >= 0.65 * w
+        and (ys_b.max() - ys_b.min()) >= 0.55 * h
+    ):
+        return _finalize_crop(bgr)
+
+    # General extraction path: locate the bright achromatic comb interior and expand
+    # outward to include its surrounding dark outer border and thick black top bar.
+    contours, _ = cv2.findContours(bright_achrom, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    img_area = float(h * w)
+    best_score = -1.0
+    best_box: tuple[int, int, int, int] | None = None
+
+    for cnt in contours:
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        box_area = float(bw * bh)
+        if bw < 12 or bh < 8 or box_area < 0.004 * img_area or box_area > 0.65 * img_area:
+            continue
+        inner_aspect = bw / max(1.0, float(bh))
+        if not (0.75 <= inner_aspect <= 3.60):
+            continue
+
+        # Expand outward across dark achromatic border pixels (top bar + side/bottom frame).
+        x1, y1, x2, y2 = x, y, x + bw, y + bh
+        max_top = max(2, round(bh * 0.48))
+        max_bot = max(1, round(bh * 0.20))
+        max_side = max(1, round(bw * 0.18))
+
+        for _ in range(max_top):
+            if y1 <= 0:
+                break
+            row_g = gray[y1 - 1, x:x2]
+            row_c = chroma[y1 - 1, x:x2]
+            if float(np.median(row_g)) < 75.0 and float(np.median(row_c)) < 28.0:
+                y1 -= 1
+            else:
+                break
+        for _ in range(max_bot):
+            if y2 >= h:
+                break
+            row_g = gray[y2, x:x2]
+            row_c = chroma[y2, x:x2]
+            if float(np.median(row_g)) < 75.0 and float(np.median(row_c)) < 28.0:
+                y2 += 1
+            else:
+                break
+        for _ in range(max_side):
+            if x1 <= 0:
+                break
+            col_g = gray[y1:y2, x1 - 1]
+            col_c = chroma[y1:y2, x1 - 1]
+            if float(np.median(col_g)) < 75.0 and float(np.median(col_c)) < 28.0:
+                x1 -= 1
+            else:
+                break
+        for _ in range(max_side):
+            if x2 >= w:
+                break
+            col_g = gray[y1:y2, x2]
+            col_c = chroma[y1:y2, x2]
+            if float(np.median(col_g)) < 75.0 and float(np.median(col_c)) < 28.0:
+                x2 += 1
+            else:
+                break
+
+        ew, eh = x2 - x1, y2 - y1
+        if ew < 14 or eh < 10:
+            continue
+        exp_aspect = ew / max(1.0, float(eh))
+        if not (1.05 <= exp_aspect <= 2.45):
+            continue
+
+        patch_g = gray[y1:y2, x1:x2]
+        patch_s = sat[y1:y2, x1:x2]
+        p08, p92 = np.percentile(patch_g, [8, 92])
+        contrast = float(p92 - p08) / 255.0
+        if contrast < 0.35:
+            continue
+
+        achrom = max(0.0, 1.0 - float(patch_s.mean()) / 85.0)
+        # Check piano-key comb signature: dark upper bar + ~6 dark/light transitions across teeth.
+        top_band = patch_g[: max(1, round(eh * 0.22)), :]
+        bot_band = patch_g[round(eh * 0.62) : max(round(eh * 0.62) + 1, round(eh * 0.90)), :]
+        top_dark_bonus = 1.0 if float(top_band.mean()) + 25.0 < float(bot_band.mean()) else 0.35
+
+        mid_y1 = round(eh * 0.26)
+        mid_y2 = max(mid_y1 + 1, round(eh * 0.56))
+        mid_x1 = max(1, round(ew * 0.06))
+        mid_x2 = min(ew - 1, round(ew * 0.94))
+        teeth_profile = patch_g[mid_y1:mid_y2, mid_x1:mid_x2].mean(axis=0)
+        mid_thr = 0.5 * (float(p08) + float(p92))
+        transitions = int(np.sum(np.abs(np.diff((teeth_profile < mid_thr).astype(np.int8)))))
+        comb_score = 1.0 / (1.0 + abs(transitions - 6) * 0.45)
+
+        aspect_score = 1.0 / (1.0 + abs(exp_aspect - 1.60))
+        score = contrast * (0.4 + 0.6 * achrom) * top_dark_bonus * (0.4 + 0.6 * comb_score) * aspect_score
+        if score > best_score:
+            best_score = score
+            best_box = (x1, y1, x2, y2)
+
+    if best_box is not None:
+        bx1, by1, bx2, by2 = best_box
+        # Trim at most 1px colored border bleed if edge rows/cols are strongly chromatic.
+        if (bx2 - bx1) > 16 and (by2 - by1) > 12:
+            if float(np.median(chroma[by1, bx1:bx2])) > 36.0:
+                by1 += 1
+            if float(np.median(chroma[by2 - 1, bx1:bx2])) > 36.0:
+                by2 -= 1
+            if float(np.median(chroma[by1:by2, bx1])) > 36.0:
+                bx1 += 1
+            if float(np.median(chroma[by1:by2, bx2 - 1])) > 36.0:
+                bx2 -= 1
+        return _finalize_crop(bgr[by1:by2, bx1:bx2])
+
+    # Fallback if no discrete badge contour was found: treat the whole image as the template.
+    return _finalize_crop(bgr)
 
 
 def render_piano_key_tag(width: int = 160, height: int = 100) -> np.ndarray:
@@ -356,20 +527,21 @@ def _sample_shirt_color(
 ) -> tuple[np.ndarray, str]:
     """Sample realistic overhead shirt BGR color.
 
-    For positive samples, heavily samples bright/overexposed white shirts (45%) so the detector
-    learns white-shirt contrast inversion where only the dark 3-tooth comb stands out.
+    For positive samples, samples 50% bright/overexposed white shirts (CIE LAB L in [185, 245])
+    so the detector learns white-shirt contrast inversion where only the dark 3-tooth comb shows.
     """
     roll = float(rng.random())
-    light_prob = 0.45 if has_tag else 0.35
-    dark_prob = 0.33 if has_tag else 0.35
+    light_prob = 0.50 if has_tag else 0.42
+    dark_prob = 0.30 if has_tag else 0.32
 
     if roll < light_prob:
-        # Pure white / overexposed white / off-white / light cool grey
-        if rng.random() < 0.55:
-            # Bright / overexposed white shirt
-            base = int(rng.integers(228, 253))
+        # White / overexposed white / off-white / light cool grey (LAB L ~ [185, 245])
+        if rng.random() < 0.58:
+            # Bright / overexposed white shirt (L ~ [215, 245])
+            base = int(rng.integers(212, 247))
         else:
-            base = int(rng.integers(198, 232))
+            # Shaded white / light cream / cool light grey (L ~ [185, 215])
+            base = int(rng.integers(180, 215))
         color = np.array(
             [
                 base + int(rng.integers(-8, 7)),
@@ -411,7 +583,7 @@ def _sample_shirt_color(
             dtype=np.float32,
         )
         tone = "mid"
-    return np.clip(color, 6.0, 254.0), tone
+    return np.clip(color, 6.0, 250.0), tone
 
 
 def _rotate_points(
@@ -436,23 +608,122 @@ def _draw_overhead_person(
 ) -> dict[str, object]:
     """Draw a realistic 90-degree overhead person silhouette onto ``canvas`` in-place.
 
+    Supports both centered nadir silhouettes and oblique off-center corridor layouts (~45% of
+    white-shirt positives) where the bright shirt occupies an upper, lower, or side third of
+    the crop while dark trousers and corridor floor fill the center and opposite region.
+
     Returns geometry metadata (torso mask, chest center, body angle, shirt color/tone,
     torso width/height) for placing either a staff tag or hard-negative distractors.
     """
     h, w = canvas.shape[:2]
-    cx = w * float(rng.uniform(0.45, 0.55))
-    cy = h * float(rng.uniform(0.45, 0.55))
-    body_angle_deg = float(rng.uniform(0.0, 360.0))
+    shirt_color, shirt_tone = _sample_shirt_color(rng, has_tag=has_tag)
+
+    # Off-center oblique perspective layout: ~45% of white-shirt positives, ~38% of white-shirt
+    # negatives, and ~20% of dark/mid shirts for realistic upper/lower corridor skew.
+    if shirt_tone == "light":
+        off_center_prob = 0.45 if has_tag else 0.38
+    else:
+        off_center_prob = 0.20
+    off_center_layout = bool(rng.random() < off_center_prob)
+
+    min_dim = float(min(w, h))
+    if off_center_layout:
+        side = str(rng.choice(["top", "bottom", "left", "right"], p=[0.35, 0.35, 0.15, 0.15]))
+        if side == "top":
+            cx = w * float(rng.uniform(0.38, 0.62))
+            cy = h * float(rng.uniform(0.24, 0.36))
+            trouser_cx = w * float(rng.uniform(0.38, 0.62))
+            trouser_cy = h * float(rng.uniform(0.56, 0.74))
+            # Forward chest points roughly downward toward trousers/center with wide jitter
+            body_angle_deg = (90.0 + float(rng.uniform(-65.0, 65.0))) % 360.0
+        elif side == "bottom":
+            cx = w * float(rng.uniform(0.38, 0.62))
+            cy = h * float(rng.uniform(0.64, 0.76))
+            trouser_cx = w * float(rng.uniform(0.38, 0.62))
+            trouser_cy = h * float(rng.uniform(0.26, 0.44))
+            body_angle_deg = (270.0 + float(rng.uniform(-65.0, 65.0))) % 360.0
+        elif side == "left":
+            cx = w * float(rng.uniform(0.25, 0.37))
+            cy = h * float(rng.uniform(0.38, 0.62))
+            trouser_cx = w * float(rng.uniform(0.56, 0.74))
+            trouser_cy = h * float(rng.uniform(0.38, 0.62))
+            body_angle_deg = (0.0 + float(rng.uniform(-65.0, 65.0))) % 360.0
+        else:
+            cx = w * float(rng.uniform(0.63, 0.75))
+            cy = h * float(rng.uniform(0.38, 0.62))
+            trouser_cx = w * float(rng.uniform(0.26, 0.44))
+            trouser_cy = h * float(rng.uniform(0.38, 0.62))
+            body_angle_deg = (180.0 + float(rng.uniform(-65.0, 65.0))) % 360.0
+
+        shoulder_half_w = min_dim * float(rng.uniform(0.24, 0.34))
+        torso_half_len = min_dim * float(rng.uniform(0.20, 0.29))
+
+        # Draw dark trousers / lower legs occupying the center/opposite region
+        trouser_base = int(rng.integers(14, 58))
+        trouser_bgr = np.array(
+            [
+                trouser_base + int(rng.integers(-4, 14)),
+                trouser_base + int(rng.integers(-4, 8)),
+                trouser_base + int(rng.integers(-4, 6)),
+            ],
+            dtype=np.float32,
+        )
+        trouser_bgr = np.clip(trouser_bgr, 8.0, 82.0)
+        trouser_mask = np.zeros((h, w), dtype=np.uint8)
+        pelvis_rx = max(4, round(min_dim * float(rng.uniform(0.18, 0.28))))
+        pelvis_ry = max(4, round(min_dim * float(rng.uniform(0.20, 0.30))))
+        cv2.ellipse(
+            trouser_mask,
+            (round(trouser_cx), round(trouser_cy)),
+            (pelvis_rx, pelvis_ry),
+            body_angle_deg,
+            0,
+            360,
+            255,
+            -1,
+        )
+        # Add two striding leg ellipses extending slightly further from torso
+        leg_dir = np.array([trouser_cx - cx, trouser_cy - cy], dtype=np.float32)
+        leg_norm = float(np.linalg.norm(leg_dir))
+        if leg_norm > 1e-4:
+            leg_dir /= leg_norm
+            leg_perp = np.array([-leg_dir[1], leg_dir[0]], dtype=np.float32)
+            for l_side in (-1.0, 1.0):
+                stride_f = float(rng.uniform(0.05, 0.28)) * min_dim
+                lat_f = l_side * float(rng.uniform(0.08, 0.16)) * min_dim
+                lcx = round(trouser_cx + leg_dir[0] * stride_f + leg_perp[0] * lat_f)
+                lcy = round(trouser_cy + leg_dir[1] * stride_f + leg_perp[1] * lat_f)
+                cv2.ellipse(
+                    trouser_mask,
+                    (lcx, lcy),
+                    (max(3, round(min_dim * 0.14)), max(3, round(min_dim * 0.08))),
+                    math.degrees(math.atan2(float(leg_dir[1]), float(leg_dir[0]))),
+                    0,
+                    360,
+                    255,
+                    -1,
+                )
+        trouser_noise = rng.normal(0.0, 3.0, size=(h, w, 3)).astype(np.float32)
+        trouser_img = np.clip(trouser_bgr[None, None, :] + trouser_noise, 0.0, 255.0)
+        trouser_soft = cv2.GaussianBlur(trouser_mask, (3, 3), 0.8).astype(np.float32) / 255.0
+        canvas[:] = np.clip(
+            canvas.astype(np.float32) * (1.0 - trouser_soft[..., None])
+            + trouser_img * trouser_soft[..., None],
+            0,
+            255,
+        ).astype(np.uint8)
+    else:
+        cx = w * float(rng.uniform(0.44, 0.56))
+        cy = h * float(rng.uniform(0.44, 0.56))
+        body_angle_deg = float(rng.uniform(0.0, 360.0))
+        shoulder_half_w = min_dim * float(rng.uniform(0.27, 0.38))
+        torso_half_len = min_dim * float(rng.uniform(0.24, 0.35))
+
     body_angle_rad = math.radians(body_angle_deg)
 
     # Unit vectors: forward (from head toward chest/front) and right (shoulder axis)
     fwd = np.array([math.cos(body_angle_rad), math.sin(body_angle_rad)], dtype=np.float32)
     right = np.array([-math.sin(body_angle_rad), math.cos(body_angle_rad)], dtype=np.float32)
-
-    min_dim = float(min(w, h))
-    shoulder_half_w = min_dim * float(rng.uniform(0.27, 0.38))
-    torso_half_len = min_dim * float(rng.uniform(0.24, 0.35))
-    shirt_color, shirt_tone = _sample_shirt_color(rng, has_tag=has_tag)
 
     # Soft floor drop-shadow under person
     shadow_mask = np.zeros((h, w), dtype=np.uint8)
@@ -663,8 +934,8 @@ def _draw_overhead_person(
         ).astype(np.uint8)
 
     # Chest placement center: in front of head on the torso
-    chest_fwd = torso_half_len * float(rng.uniform(0.08, 0.44))
-    chest_lat = shoulder_half_w * float(rng.uniform(-0.34, 0.34))
+    chest_fwd = torso_half_len * float(rng.uniform(0.06, 0.42))
+    chest_lat = shoulder_half_w * float(rng.uniform(-0.32, 0.32))
     chest_center = (
         cx + float(fwd[0] * chest_fwd + right[0] * chest_lat),
         cy + float(fwd[1] * chest_fwd + right[1] * chest_lat),
@@ -683,6 +954,7 @@ def _draw_overhead_person(
         "shirt_tone": shirt_tone,
         "shoulder_half_w": shoulder_half_w,
         "torso_half_len": torso_half_len,
+        "off_center_layout": off_center_layout,
     }
 
 
@@ -690,31 +962,48 @@ def _composite_piano_key_tag(
     canvas: np.ndarray,
     person: dict[str, object],
     rng: np.random.Generator,
+    ref_tag_bgr: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Warp and composite a tightly scaled piano-key tag onto the overhead person's chest.
+    """Warp and composite a tightly scaled piano-key tag onto the native-scale person crop.
 
-    Final tag spans 7%-18% of the square letterboxed ROI (matching real 14-26 px overhead
-    chest badges), with dedicated white-shirt contrast inversion where only the dark top bar
-    and 3 dark comb teeth remain visible.
+    When ``ref_tag_bgr`` is supplied, blends 50% procedural tags and 50% perspective-warped
+    reference badge crops. Tag spans 11-24 px at native resolution (7%-18% of the final
+    256x256 square letterboxed ROI), using multiplicative darken-only compositing on white
+    shirts so the white badge card merges seamlessly into bright fabric (Delta L in [25, 85]).
 
     Returns the 4 warped corner points ``(4, 2)`` in ``canvas`` pixel coordinates.
     """
     h, w = canvas.shape[:2]
     max_dim = float(max(w, h))
-    aspect = float(rng.uniform(1.48, 1.74))
-    tag_src_w = 160
-    tag_src_h = max(48, round(tag_src_w / aspect))
-    tag_img = render_piano_key_tag(width=tag_src_w, height=tag_src_h).astype(np.float32)
+
+    use_ref = (
+        ref_tag_bgr is not None
+        and ref_tag_bgr.ndim == 3
+        and ref_tag_bgr.shape[2] == 3
+        and ref_tag_bgr.shape[0] >= 12
+        and ref_tag_bgr.shape[1] >= 16
+        and bool(rng.random() < 0.50)
+    )
+    if use_ref:
+        assert ref_tag_bgr is not None
+        tag_img = ref_tag_bgr.astype(np.float32).copy()
+        tag_src_h, tag_src_w = tag_img.shape[:2]
+        base_aspect = tag_src_w / max(1.0, float(tag_src_h))
+        aspect = float(np.clip(base_aspect * float(rng.uniform(0.92, 1.08)), 1.35, 1.85))
+    else:
+        aspect = float(rng.uniform(1.48, 1.74))
+        tag_src_w = 160
+        tag_src_h = max(48, round(tag_src_w / aspect))
+        tag_img = render_piano_key_tag(width=tag_src_w, height=tag_src_h).astype(np.float32)
 
     shirt_tone = str(person["shirt_tone"])
     # On white/light shirts, overexposure often washes out the thin side/bottom outer border,
     # leaving primarily the thick top bar and 3 dark comb teeth.
-    if shirt_tone == "light" and rng.random() < 0.65:
+    if shirt_tone == "light" and rng.random() < 0.72:
         dilate_k = int(rng.choice([3, 5]))
         kernel = np.ones((dilate_k, dilate_k), dtype=np.uint8)
         tag_img = cv2.dilate(tag_img, kernel)
-        # Fade thin bottom/side borders slightly while keeping the top bar + 3 comb teeth intact
-        border_fade = float(rng.uniform(0.35, 0.85))
+        border_fade = float(rng.uniform(0.45, 0.92))
         teeth_cut = round(tag_src_h * 0.58)
         tag_img[teeth_cut:, :] = tag_img[teeth_cut:, :] * (1.0 - border_fade) + 246.0 * border_fade
 
@@ -723,17 +1012,21 @@ def _composite_piano_key_tag(
     tag_img += float(rng.uniform(-10.0, 12.0))
     tag_img = np.clip(tag_img, 0.0, 255.0)
 
-    # Tight physical overhead scale: final axis-aligned span strictly within 7%-18% of 256x256 ROI.
-    target_w = max_dim * float(rng.uniform(0.088, 0.165))
+    # Native physical overhead scale: 11-24 px wide on native canvas, matching 7%-18% of 256x256 ROI.
+    min_native_w = max(11.0, max_dim * 0.082)
+    max_native_w = min(24.5, max_dim * 0.165)
+    if max_native_w <= min_native_w:
+        target_w = min_native_w
+    else:
+        target_w = float(rng.uniform(min_native_w, max_native_w))
     # Foreshortening from overhead chest slope (vertical compression)
     foreshorten_y = float(rng.uniform(0.80, 1.04))
     target_h = (target_w / aspect) * foreshorten_y
 
-    # Full 0-360 degree rotation (body_angle is uniform [0, 360) + chest yaw jitter)
+    # Full 0-360 degree rotation (body_angle + chest yaw jitter, or completely arbitrary)
     body_angle_deg = float(person["body_angle_deg"])  # type: ignore[arg-type]
-    if rng.random() < 0.80:
-        # Tag horizontal axis roughly perpendicular to body heading (across chest)
-        tag_angle_deg = (body_angle_deg + 90.0 + float(rng.uniform(-40.0, 40.0))) % 360.0
+    if rng.random() < 0.78:
+        tag_angle_deg = (body_angle_deg + 90.0 + float(rng.uniform(-42.0, 42.0))) % 360.0
     else:
         tag_angle_deg = float(rng.uniform(0.0, 360.0))
     tag_angle_rad = math.radians(tag_angle_deg)
@@ -759,17 +1052,17 @@ def _composite_piano_key_tag(
     rot_w = float(rot_corners[:, 0].max() - rot_corners[:, 0].min())
     rot_h = float(rot_corners[:, 1].max() - rot_corners[:, 1].min())
     max_span_ratio = max(rot_w, rot_h) / max(1.0, max_dim)
-    if max_span_ratio > 0.178:
-        rot_corners *= 0.175 / max_span_ratio
+    if max_span_ratio > 0.176:
+        rot_corners *= 0.172 / max_span_ratio
     elif max_span_ratio < 0.072:
-        rot_corners *= 0.075 / max(1e-6, max_span_ratio)
+        rot_corners *= 0.076 / max(1e-6, max_span_ratio)
 
     min_rx, min_ry = float(rot_corners[:, 0].min()), float(rot_corners[:, 1].min())
     max_rx, max_ry = float(rot_corners[:, 0].max()), float(rot_corners[:, 1].max())
 
-    # Keep tag safely inside the interior person region (never in extreme outer margin)
-    margin_x = max(6.0, w * 0.12)
-    margin_y = max(6.0, h * 0.12)
+    # Keep tag safely inside the interior person region (consistent with 12% ROI pad + 5% inset)
+    margin_x = max(4.0, w * 0.10)
+    margin_y = max(4.0, h * 0.10)
     chest_x, chest_y = person["chest_center"]  # type: ignore[misc]
     low_x = margin_x - min_rx
     high_x = (w - 1.0 - margin_x) - max_rx
@@ -793,7 +1086,7 @@ def _composite_piano_key_tag(
     # Pre-filter high-res tag before downsampling perspective warp to avoid aliasing
     eff_target_w = max(6.0, float(np.linalg.norm(dst_corners[1] - dst_corners[0])))
     downsample_ratio = max(1.0, tag_src_w / eff_target_w)
-    pre_sigma = max(0.35, 0.38 * downsample_ratio)
+    pre_sigma = max(0.35, 0.36 * downsample_ratio)
     tag_filtered = cv2.GaussianBlur(tag_img, (0, 0), sigmaX=pre_sigma)
 
     src_corners = np.array(
@@ -825,8 +1118,7 @@ def _composite_piano_key_tag(
         borderValue=0.0,
     )
     alpha = np.clip(warped_mask / 255.0, 0.0, 1.0)
-    # Soft feather edges slightly
-    alpha = cv2.GaussianBlur(alpha, (3, 3), 0.55)
+    alpha = cv2.GaussianBlur(alpha, (3, 3), 0.50)
 
     # Realistic shirt-dependent contrast blending
     canvas_f = canvas.astype(np.float32)
@@ -836,28 +1128,24 @@ def _composite_piano_key_tag(
     )
 
     if shirt_tone == "light" or local_bg_lum > 175.0:
-        # White/light-shirt contrast inversion: white card background merges seamlessly into
-        # the bright shirt luminance, leaving mainly the compact dark top bar + 3 comb teeth
-        # with realistic optical highlight washout, reduced contrast, and slight blur.
+        # Multiplicative / darken-only compositing on bright white shirts:
+        # White badge card (tag_norm ~ 1.0) merges seamlessly into the white shirt fabric,
+        # leaving only the compact dark top bar + 3 dark comb teeth with realistic Delta L in [25, 85].
         tag_norm = np.clip(warped_tag / 245.0, 0.0, 1.0)
-        ink_floor = float(rng.uniform(0.16, 0.48))
-        blended_tag = canvas_f * (ink_floor + (1.0 - ink_floor) * tag_norm)
-        # Keep minimal card paper contrast so bright white shirts swallow the white border
-        paper_mix = float(rng.uniform(0.0, 0.16))
-        effective_tag = blended_tag * (1.0 - paper_mix) + warped_tag * paper_mix
-        if rng.random() < 0.65:
-            # Slight optical softness on tiny white-shirt comb teeth
-            effective_tag = cv2.GaussianBlur(
-                effective_tag,
-                (0, 0),
-                sigmaX=float(rng.uniform(0.35, 0.90)),
-            )
+        target_delta_l = float(rng.uniform(25.0, 85.0))
+        dark_frac = np.clip(1.0 - tag_norm, 0.0, 1.0)
+        darken_gain = np.clip(
+            1.0 - (target_delta_l / max(100.0, local_bg_lum)) * dark_frac,
+            0.08,
+            1.0,
+        )
+        effective_tag = np.minimum(canvas_f, canvas_f * darken_gain)
         out = canvas_f * (1.0 - alpha[..., None]) + effective_tag * alpha[..., None]
     elif shirt_tone == "dark" or local_bg_lum < 70.0:
         # On black/dark shirts, bright white slots dominate with subtle highlight bloom.
         bright_only = np.clip((warped_tag - 140.0) / 115.0, 0.0, 1.0) * alpha[..., None]
-        bloom = cv2.GaussianBlur(bright_only, (0, 0), sigmaX=float(rng.uniform(0.8, 1.8)))
-        bloom_strength = float(rng.uniform(18.0, 52.0))
+        bloom = cv2.GaussianBlur(bright_only, (0, 0), sigmaX=float(rng.uniform(0.6, 1.4)))
+        bloom_strength = float(rng.uniform(16.0, 48.0))
         out = canvas_f * (1.0 - alpha[..., None]) + warped_tag * alpha[..., None]
         out += bloom * bloom_strength
     else:
@@ -874,33 +1162,154 @@ def _draw_hard_negative_distractor(
     person: dict[str, object],
     rng: np.random.Generator,
 ) -> None:
-    """Draw realistic non-staff chest/shirt distractors for hard-negative training."""
-    kind = rng.choice(
-        [
-            "plain",
-            "plain_white_patch",
-            "wrong_bar_count",
-            "collar_stripes",
-            "shirt_collar",
-            "headset_glint",
-            "chest_logo",
-            "lanyard",
-            "pocket_or_zipper",
-        ],
-        p=[0.12, 0.16, 0.18, 0.11, 0.12, 0.10, 0.08, 0.06, 0.07],
-    )
+    """Draw realistic non-staff chest/shirt distractors for hard-negative training.
+
+    Includes dedicated white-shirt hard negatives (dark fabric folds, plain chest shadow
+    smudges, collar seams, backpack straps, and lanyards without the 3-tooth comb) so
+    non-staff white-shirt customers do not trigger false positives.
+    """
+    shirt_tone = str(person["shirt_tone"])
+    if shirt_tone == "light":
+        kind = str(
+            rng.choice(
+                [
+                    "white_shirt_folds",
+                    "white_shirt_shadow",
+                    "backpack_straps",
+                    "shirt_collar",
+                    "lanyard",
+                    "wrong_bar_count",
+                    "plain",
+                    "chest_logo",
+                    "collar_stripes",
+                    "pocket_or_zipper",
+                ],
+                p=[0.22, 0.18, 0.14, 0.11, 0.10, 0.09, 0.06, 0.04, 0.03, 0.03],
+            )
+        )
+    else:
+        kind = str(
+            rng.choice(
+                [
+                    "plain",
+                    "plain_white_patch",
+                    "wrong_bar_count",
+                    "collar_stripes",
+                    "shirt_collar",
+                    "headset_glint",
+                    "chest_logo",
+                    "lanyard",
+                    "backpack_straps",
+                    "pocket_or_zipper",
+                ],
+                p=[0.11, 0.15, 0.17, 0.10, 0.11, 0.09, 0.08, 0.06, 0.07, 0.06],
+            )
+        )
     if kind == "plain":
         return
 
     h, w = canvas.shape[:2]
     max_dim = float(max(w, h))
+    min_dim = float(min(w, h))
     chest_x, chest_y = person["chest_center"]  # type: ignore[misc]
     body_angle_deg = float(person["body_angle_deg"])  # type: ignore[arg-type]
     angle_rad = math.radians(body_angle_deg + 90.0 + float(rng.uniform(-25.0, 25.0)))
     fwd = np.asarray(person["fwd"], dtype=np.float32)
     right = np.asarray(person["right"], dtype=np.float32)
+    torso_mask = np.asarray(person["torso_mask"], dtype=np.uint8)
 
-    if kind == "plain_white_patch":
+    if kind == "white_shirt_folds":
+        # Dark fabric creases/folds on white shirts (smooth darkened bands without 3-tooth comb)
+        crease_layer = np.zeros((h, w), dtype=np.float32)
+        n_creases = int(rng.integers(2, 6))
+        for _ in range(n_creases):
+            base_pt = np.array([chest_x, chest_y], dtype=np.float32) + (
+                fwd * float(rng.uniform(-min_dim * 0.20, min_dim * 0.22))
+                + right * float(rng.uniform(-min_dim * 0.22, min_dim * 0.22))
+            )
+            c_ang = math.radians(float(rng.uniform(0.0, 180.0)))
+            c_dir = np.array([math.cos(c_ang), math.sin(c_ang)], dtype=np.float32)
+            c_len = float(rng.uniform(min_dim * 0.12, min_dim * 0.34))
+            p1 = base_pt - c_dir * (c_len * 0.5)
+            p2 = base_pt + c_dir * (c_len * 0.5)
+            cv2.line(
+                crease_layer,
+                (round(float(p1[0])), round(float(p1[1]))),
+                (round(float(p2[0])), round(float(p2[1]))),
+                float(rng.uniform(0.5, 1.0)),
+                int(rng.integers(1, 4)),
+            )
+        crease_blur = cv2.GaussianBlur(crease_layer, (0, 0), sigmaX=float(rng.uniform(1.0, 2.5)))
+        crease_mask = crease_blur * (torso_mask.astype(np.float32) / 255.0)
+        drop_l = float(rng.uniform(22.0, 75.0))
+        canvas[:] = np.clip(
+            canvas.astype(np.float32) - crease_mask[..., None] * drop_l,
+            0.0,
+            255.0,
+        ).astype(np.uint8)
+
+    elif kind == "white_shirt_shadow":
+        # Compact dark chest shadow or bar smudge on white shirt (no 3-tooth comb structure)
+        shadow_layer = np.zeros((h, w), dtype=np.float32)
+        sw = max_dim * float(rng.uniform(0.07, 0.18))
+        sh = sw / float(rng.uniform(1.1, 2.8))
+        if rng.random() < 0.55:
+            cv2.ellipse(
+                shadow_layer,
+                (round(chest_x), round(chest_y)),
+                (max(2, round(sw * 0.5)), max(2, round(sh * 0.5))),
+                math.degrees(angle_rad),
+                0,
+                360,
+                1.0,
+                -1,
+            )
+        else:
+            rect = np.array(
+                [[-sw / 2, -sh / 2], [sw / 2, -sh / 2], [sw / 2, sh / 2], [-sw / 2, sh / 2]],
+                dtype=np.float32,
+            )
+            pts = _rotate_points(rect, (0.0, 0.0), angle_rad) + np.array([chest_x, chest_y])
+            cv2.fillConvexPoly(shadow_layer, np.round(pts).astype(np.int32), 1.0)
+        shadow_blur = cv2.GaussianBlur(shadow_layer, (0, 0), sigmaX=float(rng.uniform(0.8, 2.0)))
+        shadow_mask = shadow_blur * (torso_mask.astype(np.float32) / 255.0)
+        drop_l = float(rng.uniform(28.0, 88.0))
+        canvas[:] = np.clip(
+            canvas.astype(np.float32) - shadow_mask[..., None] * drop_l,
+            0.0,
+            255.0,
+        ).astype(np.uint8)
+
+    elif kind == "backpack_straps":
+        # 1 or 2 dark backpack/bag straps running across shoulders/torso
+        strap_val = int(rng.integers(14, 58))
+        strap_col = (strap_val, strap_val + int(rng.integers(0, 8)), strap_val + int(rng.integers(0, 8)))
+        shoulder_hw = float(person["shoulder_half_w"])  # type: ignore[arg-type]
+        torso_hl = float(person["torso_half_len"])  # type: ignore[arg-type]
+        overlay = canvas.copy()
+        n_straps = int(rng.choice([1, 2], p=[0.35, 0.65]))
+        sides = [-1.0, 1.0] if n_straps == 2 else [float(rng.choice([-1.0, 1.0]))]
+        thickness = max(2, round(min_dim * float(rng.uniform(0.035, 0.065))))
+        for s_side in sides:
+            lat_off = right * (s_side * shoulder_hw * float(rng.uniform(0.32, 0.58)))
+            p1 = np.array([chest_x, chest_y]) - fwd * (torso_hl * 1.1) + lat_off
+            p2 = np.array([chest_x, chest_y]) + fwd * (torso_hl * 0.9) + lat_off * 0.85
+            cv2.line(
+                overlay,
+                (round(float(p1[0])), round(float(p1[1]))),
+                (round(float(p2[0])), round(float(p2[1]))),
+                strap_col,
+                thickness,
+            )
+        blend = (torso_mask.astype(np.float32) / 255.0) * float(rng.uniform(0.75, 0.98))
+        canvas[:] = np.clip(
+            canvas.astype(np.float32) * (1.0 - blend[..., None])
+            + overlay.astype(np.float32) * blend[..., None],
+            0,
+            255,
+        ).astype(np.uint8)
+
+    elif kind == "plain_white_patch":
         # Blank white/light chest card (no black piano-key teeth)
         pw = max_dim * float(rng.uniform(0.08, 0.22))
         ph = pw / float(rng.uniform(1.2, 2.0))
@@ -1087,8 +1496,8 @@ def _draw_hard_negative_distractor(
 
 
 def _apply_motion_blur(img: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """Apply directional linear motion blur kernel."""
-    ksize = int(rng.choice([3, 5, 7]))
+    """Apply directional linear motion blur kernel (3-9 px at native sensor scale)."""
+    ksize = int(rng.choice([3, 5, 7, 9], p=[0.35, 0.35, 0.20, 0.10]))
     angle_deg = float(rng.uniform(0.0, 180.0))
     kernel = np.zeros((ksize, ksize), dtype=np.float32)
     kernel[ksize // 2, :] = 1.0
@@ -1101,32 +1510,39 @@ def _apply_motion_blur(img: np.ndarray, rng: np.random.Generator) -> np.ndarray:
 
 
 def _apply_imaging_degradations(img: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """Apply realistic CCTV motion blur, defocus, photometric jitter, noise, and JPEG artifacts."""
+    """Apply native-resolution CCTV motion blur, defocus, noise, and low-bitrate block compression."""
     out = img.copy()
 
-    if rng.random() < 0.45:
+    # Directional linear motion blur at native sensor resolution (3-9 px along random walking angle)
+    if rng.random() < 0.65:
         out = _apply_motion_blur(out, rng)
 
-    if rng.random() < 0.60:
-        sigma = float(rng.uniform(0.35, 1.35))
+    # Mild optical defocus at native sensor resolution
+    if rng.random() < 0.55:
+        sigma = float(rng.uniform(0.30, 0.95))
         out = cv2.GaussianBlur(out, (0, 0), sigmaX=sigma)
 
     # Photometric jitter: contrast, brightness, and gamma
     out_f = out.astype(np.float32)
-    contrast = float(rng.uniform(0.80, 1.24))
-    brightness = float(rng.uniform(-22.0, 22.0))
+    contrast = float(rng.uniform(0.82, 1.22))
+    brightness = float(rng.uniform(-20.0, 20.0))
     out_f = np.clip(out_f * contrast + brightness, 0.0, 255.0)
 
-    gamma = float(rng.uniform(0.78, 1.28))
+    gamma = float(rng.uniform(0.80, 1.25))
     out_f = np.power(out_f / 255.0, gamma) * 255.0
 
-    # Sensor noise
-    noise_std = float(rng.uniform(1.5, 9.5))
-    out_f += rng.normal(0.0, noise_std, size=out_f.shape).astype(np.float32)
+    # Sensor luminance + mild chroma noise at native scale
+    luma_std = float(rng.uniform(1.5, 8.5))
+    luma_noise = rng.normal(0.0, luma_std, size=(out_f.shape[0], out_f.shape[1], 1)).astype(np.float32)
+    chroma_noise = rng.normal(0.0, luma_std * 0.35, size=out_f.shape).astype(np.float32)
+    out_f += luma_noise + chroma_noise
     out = np.clip(out_f, 0.0, 255.0).astype(np.uint8)
 
-    # JPEG compression artifacts (quality 30-80)
-    jpeg_quality = int(rng.integers(30, 81))
+    # Low-bitrate H.264/JPEG block compression at native scale (predominantly quality 25-58)
+    if rng.random() < 0.85:
+        jpeg_quality = int(rng.integers(25, 59))
+    else:
+        jpeg_quality = int(rng.integers(59, 83))
     ok, encoded = cv2.imencode(".jpg", out, [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality])
     if ok:
         decoded = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
@@ -1140,8 +1556,14 @@ def generate_overhead_person_roi(
     roi_size: int = 256,
     has_tag: bool = True,
     rng: np.random.Generator | None = None,
+    ref_tag_bgr: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[tuple[float, float, float, float]]]:
     """Synthesize a realistic 90-degree overhead person ROI and normalized YOLO tag boxes.
+
+    Simulates the exact native overhead imaging chain: renders the person and badge onto a
+    native-resolution canvas (w in [72, 145], h in [85, 185]), applies motion blur, defocus,
+    sensor noise, and JPEG block compression at native scale, and then square-letterbox upscales
+    via ``cv2.INTER_LINEAR`` to ``roi_size x roi_size`` matching ``crop_person_roi``.
 
     Args:
         roi_size: Output square ROI width/height in pixels (default 256).
@@ -1149,6 +1571,8 @@ def generate_overhead_person_roi(
             staff name tag and returns ``[(cx, cy, w, h)]`` normalized to ``[0, 1]``.
             If ``False``, renders hard-negative distractors and returns ``[]``.
         rng: Optional NumPy random generator for deterministic reproducibility.
+        ref_tag_bgr: Optional tightly cropped monochrome reference badge BGR image blended
+            50/50 alongside procedural tags on positive samples.
 
     Returns:
         Tuple of ``(roi_bgr_uint8, boxes_xywh_norm)`` where ``roi_bgr_uint8`` has shape
@@ -1159,19 +1583,9 @@ def generate_overhead_person_roi(
 
     gen = rng if rng is not None else np.random.default_rng()
 
-    # Native overhead person bounding-box resolution (~90-150 px) before Stage 1 upscaling
-    long_side = int(gen.integers(90, 151))
-    if gen.random() < 0.65:
-        aspect_ratio = float(gen.uniform(0.72, 1.32))
-    else:
-        aspect_ratio = 1.0
-
-    if aspect_ratio >= 1.0:
-        native_w = long_side
-        native_h = max(64, round(long_side / aspect_ratio))
-    else:
-        native_h = long_side
-        native_w = max(64, round(long_side * aspect_ratio))
+    # Native overhead person bounding-box resolution (w in [72, 145], h in [85, 185])
+    native_w = int(gen.integers(72, 146))
+    native_h = int(gen.integers(85, 186))
 
     native_canvas = _sample_floor_background(native_h, native_w, gen)
     # Render cluttered office/retail margin furniture on BOTH positives and hard negatives
@@ -1182,27 +1596,31 @@ def generate_overhead_person_roi(
 
     tag_corners_native: np.ndarray | None = None
     if has_tag:
-        tag_corners_native = _composite_piano_key_tag(native_canvas, person, gen)
+        tag_corners_native = _composite_piano_key_tag(
+            native_canvas,
+            person,
+            gen,
+            ref_tag_bgr=ref_tag_bgr,
+        )
     else:
         _draw_hard_negative_distractor(native_canvas, person, gen)
 
-    # Replicate Stage 1 square letterbox upscaling (bilinear or bicubic)
+    # Apply CCTV motion blur, defocus, noise, and JPEG block artifacts AT NATIVE SCALE first
+    native_degraded = _apply_imaging_degradations(native_canvas, gen)
+
+    # Exact crop_person_roi square-letterbox upscaling via cv2.INTER_LINEAR (INTER_AREA if downscaling)
     scale = roi_size / float(max(native_h, native_w))
     scaled_w = max(1, min(roi_size, round(native_w * scale)))
     scaled_h = max(1, min(roi_size, round(native_h * scale)))
-    interp = int(gen.choice([cv2.INTER_LINEAR, cv2.INTER_CUBIC]))
-    resized = cv2.resize(native_canvas, (scaled_w, scaled_h), interpolation=interp)
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    resized = cv2.resize(native_degraded, (scaled_w, scaled_h), interpolation=interp)
 
-    roi = np.zeros((roi_size, roi_size, 3), dtype=np.uint8)
+    # Match crop_person_roi zero padding (80%) plus standard letterbox gray (20%) for border invariance
+    pad_val = 0 if gen.random() < 0.80 else 114
+    roi = np.full((roi_size, roi_size, 3), pad_val, dtype=np.uint8)
     x_off = (roi_size - scaled_w) // 2
     y_off = (roi_size - scaled_h) // 2
     roi[y_off : y_off + scaled_h, x_off : x_off + scaled_w] = resized
-
-    # Apply degradations to the active region first, then JPEG-encode the full letterboxed ROI
-    active = roi[y_off : y_off + scaled_h, x_off : x_off + scaled_w]
-    roi[y_off : y_off + scaled_h, x_off : x_off + scaled_w] = _apply_imaging_degradations(
-        active, gen
-    )
 
     if not has_tag or tag_corners_native is None:
         return roi, []

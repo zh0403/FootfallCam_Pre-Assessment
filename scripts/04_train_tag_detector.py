@@ -38,7 +38,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="yolo11n.pt",
         help="Ultralytics base checkpoint to fine-tune.",
     )
-    parser.add_argument("--epochs", type=int, default=40, help="Maximum training epochs.")
+    parser.add_argument("--epochs", type=int, default=45, help="Maximum training epochs.")
     parser.add_argument("--imgsz", type=int, default=256, help="Square training/export image size.")
     parser.add_argument("--batch", type=int, default=64, help="Training batch size.")
     parser.add_argument(
@@ -137,6 +137,7 @@ def _run_parity_check(
         input_size=imgsz,
         conf_threshold=conf_threshold,
         iou_threshold=iou_threshold,
+        enable_light_shirt_clahe=False,
     )
 
     score_diffs: list[float] = []
@@ -242,24 +243,34 @@ def train_and_export(args: argparse.Namespace) -> dict:
     print(f"Training Stage 2 tag verifier ({args.base_model}) on device='{device}'...")
     t_start = time.perf_counter()
     model = YOLO(args.base_model)
-    train_results = model.train(
-        data=str(data_path.resolve()),
-        epochs=args.epochs,
-        imgsz=args.imgsz,
-        batch=args.batch,
-        device=device,
-        project=str(project_dir.resolve()),
-        name=args.name,
-        degrees=180.0,
-        flipud=0.5,
-        fliplr=0.5,
-        mosaic=0.3,
-        scale=0.35,
-        hsv_v=0.35,
-        patience=12,
-        workers=4,
-        exist_ok=True,
-    )
+    train_kwargs = {
+        "data": str(data_path.resolve()),
+        "epochs": args.epochs,
+        "imgsz": args.imgsz,
+        "batch": args.batch,
+        "device": device,
+        "project": str(project_dir.resolve()),
+        "name": args.name,
+        "degrees": 180.0,
+        "flipud": 0.5,
+        "fliplr": 0.5,
+        "mosaic": 0.3,
+        "scale": 0.35,
+        "hsv_h": 0.015,
+        "hsv_s": 0.30,
+        "hsv_v": 0.35,
+        "patience": 15,
+        "workers": 4,
+        "exist_ok": True,
+    }
+    cache_mode: str | bool = "ram"
+    try:
+        train_results = model.train(cache="ram", **train_kwargs)
+    except (TypeError, ValueError, RuntimeError, MemoryError, OSError) as exc:
+        print(f"WARNING: cache='ram' failed ({exc}); falling back to cache=False.")
+        cache_mode = False
+        model = YOLO(args.base_model)
+        train_results = model.train(cache=False, **train_kwargs)
     train_elapsed_sec = time.perf_counter() - t_start
 
     save_dir = Path(getattr(train_results, "save_dir", project_dir / args.name))
@@ -348,6 +359,7 @@ def train_and_export(args: argparse.Namespace) -> dict:
         "epochs_requested": args.epochs,
         "imgsz": args.imgsz,
         "batch": args.batch,
+        "cache": cache_mode,
         "train_elapsed_sec": round(train_elapsed_sec, 2),
         "best_pt": str(best_pt),
         "export_path": str(export_path),

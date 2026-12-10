@@ -12,6 +12,7 @@ from src.tag_verifier import (
     OnnxTagVerifier,
     TagDetection,
     enhance_light_roi,
+    is_light_ring_around_box,
     is_light_torso_roi,
     map_roi_box_to_frame,
     passes_geometric_sanity,
@@ -305,10 +306,22 @@ def test_is_light_torso_roi_and_enhance_light_roi() -> None:
     light_center_roi[64:192, 64:192] = 225
     assert is_light_torso_roi(light_center_roi, luma_threshold=140.0) is True
 
-    # Bright border but dark central torso -> False
-    dark_center_roi = np.full((256, 256, 3), 230, dtype=np.uint8)
-    dark_center_roi[64:192, 64:192] = 35
-    assert is_light_torso_roi(dark_center_roi, luma_threshold=140.0) is False
+    # Bright outer margin (outside [15%:85%]) with dark torso occupying interior -> False
+    dark_interior_roi = np.full((256, 256, 3), 230, dtype=np.uint8)
+    dark_interior_roi[38:218, 38:218] = 35
+    assert is_light_torso_roi(dark_interior_roi, luma_threshold=140.0) is False
+
+    # Off-center white shirt in top third with dark trousers filling the ROI center -> True!
+    off_center_top = np.full((256, 256, 3), 85, dtype=np.uint8)
+    off_center_top[96:218, 50:206] = 30   # Dark trousers in center/lower region
+    off_center_top[38:96, 56:200] = 225   # White shirt in upper third only
+    assert is_light_torso_roi(off_center_top, luma_threshold=140.0) is True
+
+    # Off-center white shirt in bottom third with dark center trousers -> True!
+    off_center_bottom = np.full((256, 256, 3), 85, dtype=np.uint8)
+    off_center_bottom[38:160, 50:206] = 30
+    off_center_bottom[160:218, 56:200] = 225
+    assert is_light_torso_roi(off_center_bottom, luma_threshold=140.0) is True
 
     # Enhance a washed-out white shirt with faint dark piano-key stripes
     washed_white = np.full((256, 256, 3), 240, dtype=np.uint8)
@@ -321,6 +334,21 @@ def test_is_light_torso_roi_and_enhance_light_roi() -> None:
     raw_gap = float(washed_white[120, 118, 0]) - float(washed_white[120, 112, 0])
     enh_gap = float(enhanced[120, 118, 0]) - float(enhanced[120, 112, 0])
     assert enh_gap > raw_gap
+
+
+def test_is_light_ring_around_box_distinguishes_white_vs_dark_shirt() -> None:
+    # Dark-shirt person standing on a bright white floor: local ring around chest tag is DARK -> False
+    frame_dark_shirt = np.full((300, 300, 3), 235, dtype=np.uint8)
+    frame_dark_shirt[80:220, 90:210] = 35  # Dark shirt torso
+    tag_box = (135.0, 135.0, 165.0, 155.0)
+    frame_dark_shirt[135:155, 135:165] = 240  # Bright white badge on dark shirt
+    assert is_light_ring_around_box(frame_dark_shirt, tag_box, luma_threshold=140.0) is False
+
+    # White-shirt person over dark corridor floor & dark trousers: local ring around chest tag is WHITE -> True
+    frame_white_shirt = np.full((300, 300, 3), 30, dtype=np.uint8)
+    frame_white_shirt[100:185, 105:195] = 225  # Bright white shirt
+    frame_white_shirt[135:155, 135:165] = 45   # Dark comb pixels inside tag box
+    assert is_light_ring_around_box(frame_white_shirt, tag_box, luma_threshold=140.0) is True
 
 
 def test_dual_view_light_shirt_fallback_triggers_only_on_bright_rois_and_enforces_sanity() -> None:

@@ -171,22 +171,110 @@ def passes_geometric_sanity(
 
 
 def is_light_torso_roi(roi_bgr: np.ndarray, luma_threshold: float = 140.0) -> bool:
-    """Return True if the central torso crop has high CIE LAB luminance (white/light shirt).
+    """Return True if any interior quadrant of the ROI contains a bright/white shirt region.
 
-    Inspects the central ``[25%:75%, 25%:75%]`` region so dark corridor floors or background
-    edges do not suppress light-shirt detection.
+    Inspects the inner ``[15%:85%, 15%:85%]`` region in CIE LAB ``L``, divided into 4
+    overlapping interior quadrants (top, bottom, left, right) plus the center. Returns
+    ``True`` if any interior quadrant has 75th-percentile ``L >= luma_threshold`` or the
+    overall inner 85th-percentile ``L >= luma_threshold``. This reliably catches off-center
+    white shirts near oblique corridor edges where dark trousers occupy the ROI center.
     """
     if roi_bgr.ndim != 3 or roi_bgr.shape[2] != 3 or roi_bgr.size == 0:
         return False
 
     h, w = roi_bgr.shape[:2]
-    y1, y2 = h // 4, (3 * h) // 4
-    x1, x2 = w // 4, (3 * w) // 4
-    center = roi_bgr[y1:y2, x1:x2] if (y2 > y1 and x2 > x1) else roi_bgr
+    y1 = round(h * 0.15)
+    y2 = round(h * 0.85)
+    x1 = round(w * 0.15)
+    x2 = round(w * 0.85)
+    inner = roi_bgr[y1:y2, x1:x2] if (y2 > y1 and x2 > x1) else roi_bgr
 
-    lab = cv2.cvtColor(center, cv2.COLOR_BGR2LAB)
-    p75_luma = float(np.percentile(lab[:, :, 0], 75))
-    return p75_luma >= float(luma_threshold)
+    l_chan = cv2.cvtColor(inner, cv2.COLOR_BGR2LAB)[:, :, 0]
+    thr = float(luma_threshold)
+    if float(np.percentile(l_chan, 85)) >= thr:
+        return True
+
+    ih, iw = l_chan.shape
+    if ih >= 4 and iw >= 4:
+        mid_y_hi = max(1, round(ih * 0.55))
+        mid_y_lo = min(ih - 1, round(ih * 0.45))
+        mid_x_hi = max(1, round(iw * 0.55))
+        mid_x_lo = min(iw - 1, round(iw * 0.45))
+        cy1 = ih // 4
+        cy2 = max(cy1 + 1, (3 * ih) // 4)
+        cx1 = iw // 4
+        cx2 = max(cx1 + 1, (3 * iw) // 4)
+
+        quadrants = (
+            l_chan[:mid_y_hi, :],          # top
+            l_chan[mid_y_lo:, :],          # bottom
+            l_chan[:, :mid_x_hi],          # left
+            l_chan[:, mid_x_lo:],          # right
+            l_chan[cy1:cy2, cx1:cx2],      # center
+        )
+        for region in quadrants:
+            if region.size > 0 and float(np.percentile(region, 75)) >= thr:
+                return True
+        return False
+
+    return float(np.percentile(l_chan, 75)) >= thr
+
+
+def is_light_ring_around_box(
+    frame_bgr: np.ndarray,
+    box_xyxy: tuple[float, float, float, float],
+    luma_threshold: float = 140.0,
+) -> bool:
+    """Return True if the local shirt fabric ring surrounding ``box_xyxy`` is light/white.
+
+    Samples the CIE LAB ``L`` median inside an expanded bounding box (``+0.6x`` box width
+    and height on each side) minus the inner tag box itself, avoiding bright floor pixels
+    far from the chest badge.
+    """
+    if frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3 or frame_bgr.size == 0:
+        return False
+
+    img_h, img_w = frame_bgr.shape[:2]
+    bx1, by1, bx2, by2 = (float(v) for v in box_xyxy)
+    if bx2 < bx1:
+        bx1, bx2 = bx2, bx1
+    if by2 < by1:
+        by1, by2 = by2, by1
+
+    bw = bx2 - bx1
+    bh = by2 - by1
+    if bw <= 0.0 or bh <= 0.0:
+        return False
+
+    expand_x = 0.6 * bw
+    expand_y = 0.6 * bh
+    ox1 = max(0, min(img_w, math.floor(bx1 - expand_x)))
+    oy1 = max(0, min(img_h, math.floor(by1 - expand_y)))
+    ox2 = max(0, min(img_w, math.ceil(bx2 + expand_x)))
+    oy2 = max(0, min(img_h, math.ceil(by2 + expand_y)))
+
+    if ox2 <= ox1 or oy2 <= oy1:
+        return False
+
+    patch = frame_bgr[oy1:oy2, ox1:ox2]
+    ph, pw = patch.shape[:2]
+    ring_mask = np.ones((ph, pw), dtype=bool)
+
+    ix1 = max(0, min(pw, math.floor(bx1) - ox1))
+    iy1 = max(0, min(ph, math.floor(by1) - oy1))
+    ix2 = max(0, min(pw, math.ceil(bx2) - ox1))
+    iy2 = max(0, min(ph, math.ceil(by2) - oy1))
+    if ix2 > ix1 and iy2 > iy1:
+        ring_mask[iy1:iy2, ix1:ix2] = False
+
+    if not np.any(ring_mask):
+        return False
+
+    l_chan = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB)[:, :, 0]
+    ring_luma = l_chan[ring_mask]
+    if ring_luma.size == 0:
+        return False
+    return float(np.median(ring_luma)) >= float(luma_threshold)
 
 
 def enhance_light_roi(

@@ -15,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.synthetic import generate_overhead_person_roi
+from src.synthetic import generate_overhead_person_roi, load_reference_tag_template
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -32,7 +32,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--train-count",
         type=int,
-        default=3600,
+        default=4000,
         help="Total number of synthetic training samples.",
     )
     parser.add_argument(
@@ -52,6 +52,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=42,
         help="Random seed for deterministic dataset generation.",
+    )
+    parser.add_argument(
+        "--ref-tag",
+        type=str,
+        default=None,
+        help="Optional reference badge image path blended alongside procedural tags.",
     )
     parser.add_argument(
         "--preview-out",
@@ -142,16 +148,21 @@ def _generate_split(
     neg_ratio: float,
     out_dir: Path,
     rng: np.random.Generator,
+    ref_tag_bgr: np.ndarray | None = None,
     collect_preview: bool = False,
 ) -> tuple[dict[str, int], list[np.ndarray], list[np.ndarray]]:
     """Generate one dataset split (train or val) in standard Ultralytics YOLO format."""
     img_dir = out_dir / "images" / split_name
     lbl_dir = out_dir / "labels" / split_name
 
+    # Clean stale .png/.jpg/.txt files and Ultralytics .cache files before writing
     for directory in (img_dir, lbl_dir):
         if directory.exists():
             shutil.rmtree(directory)
         directory.mkdir(parents=True, exist_ok=True)
+    cache_file = out_dir / "labels" / f"{split_name}.cache"
+    if cache_file.exists():
+        cache_file.unlink()
 
     neg_count = round(count * neg_ratio)
     pos_count = count - neg_count
@@ -162,7 +173,12 @@ def _generate_split(
     neg_tiles: list[np.ndarray] = []
 
     for idx, has_tag in enumerate(flags):
-        roi, boxes = generate_overhead_person_roi(roi_size=256, has_tag=bool(has_tag), rng=rng)
+        roi, boxes = generate_overhead_person_roi(
+            roi_size=256,
+            has_tag=bool(has_tag),
+            rng=rng,
+            ref_tag_bgr=ref_tag_bgr,
+        )
         stem = f"{split_name}_{idx:05d}"
         cv2.imwrite(str(img_dir / f"{stem}.jpg"), roi, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
 
@@ -187,6 +203,11 @@ def generate_dataset(args: argparse.Namespace) -> dict[str, dict[str, int]]:
     if not (0.0 <= args.neg_ratio <= 1.0):
         raise ValueError(f"--neg-ratio must be in [0.0, 1.0], got {args.neg_ratio}")
 
+    ref_tag_bgr: np.ndarray | None = None
+    ref_tag_path = getattr(args, "ref_tag", None)
+    if ref_tag_path:
+        ref_tag_bgr = load_reference_tag_template(ref_tag_path)
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(args.seed)
@@ -197,6 +218,7 @@ def generate_dataset(args: argparse.Namespace) -> dict[str, dict[str, int]]:
         neg_ratio=args.neg_ratio,
         out_dir=out_dir,
         rng=rng,
+        ref_tag_bgr=ref_tag_bgr,
         collect_preview=True,
     )
     val_stats, _, _ = _generate_split(
@@ -205,6 +227,7 @@ def generate_dataset(args: argparse.Namespace) -> dict[str, dict[str, int]]:
         neg_ratio=args.neg_ratio,
         out_dir=out_dir,
         rng=rng,
+        ref_tag_bgr=ref_tag_bgr,
         collect_preview=False,
     )
 
@@ -225,6 +248,7 @@ def generate_dataset(args: argparse.Namespace) -> dict[str, dict[str, int]]:
     print(f"Dataset Dir : {out_dir}")
     print(f"YOLO Config : {yaml_path}")
     print(f"QC Preview  : {preview_path}")
+    print(f"Ref Tag     : {ref_tag_path if ref_tag_path else 'None (100% procedural)'}")
     print(
         f"Train Split : {train_stats['total']} total "
         f"({train_stats['positive']} positive, {train_stats['negative']} negative)"
